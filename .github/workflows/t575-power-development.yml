@@ -1,0 +1,201 @@
+# One-shot SM-T575 full graphical Duranium/Phosh preview.
+# Uses the upstream working Wi-Fi kernel source and userspace, but the LTE
+# DTB, LTE board identity and the bootloader-on G3D power workaround.
+# Builds an image only. DOES NOT install, flash, sign or publish updates.
+name: t575-power-development
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - work/t575-power-1.1
+    paths:
+      - 'pmos/aports/device/testing/linux-postmarketos-exynos9810/**'
+      - '.github/workflows/t575-power-development.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: t575-power-development
+  cancel-in-progress: true
+
+jobs:
+  build-lte-apks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Recheck LTE-only build isolation and imported upstream fixes
+        run: |
+          set -euo pipefail
+          scripts/config check
+          python3 ci/t575-aport-checksums.py
+          python3 ci/t575-phosh-preflight.py source
+          python3 - <<'PY'
+          from pathlib import Path
+          s = Path("config.toml").read_text()
+          assert 'codename = "gtactive3"' in s
+          assert 'images = false' in s, "Keep the LTE release channel disabled"
+          apk = Path("pmos/aports/device/testing/linux-postmarketos-exynos9810/APKBUILD").read_text()
+          assert "t575-gpu-first-desktop.patch" in apk
+          patch = Path("pmos/aports/device/testing/linux-postmarketos-exynos9810/t575-gpu-first-desktop.patch").read_text()
+          diffs = [line for line in patch.splitlines() if line.startswith("diff --git ")]
+          assert diffs == ["diff --git a/arch/arm64/boot/dts/exynos/exynos9810-gtactive3.dts b/arch/arm64/boot/dts/exynos/exynos9810-gtactive3.dts"], diffs
+          assert "+\t/delete-property/ power-domains;" in patch
+          print("PASS: LTE-only GPU workaround; no Wi-Fi/common DTS changes")
+          print("PASS: LTE image publishing still disabled")
+          PY
+
+      - name: Free space and enable ARM64 image assembly
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift
+          sudo docker system prune -af || true
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends qemu-user-static binfmt-support erofs-utils zstd podman gnupg
+          ls /proc/sys/fs/binfmt_misc/ | grep -i aarch64
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          df -h /
+
+      - name: Prepare original postmarketOS Duranium build trees
+        run: ci/prepare
+
+      - name: Verify canonical Nura package builder
+        run: |
+          set -euo pipefail
+          P=work/duranium-build/contrib/samsung-gtactive3/pkgbuilder.Containerfile
+          BASE=gitlab.nura.eco:5050/nura/nura-oci:edge
+          grep -Fxq "FROM $BASE" "$P"
+          docker pull "$BASE"
+          DIGEST=$(docker image inspect --format '{{index .RepoDigests 0}}' "$BASE")
+          test -n "$DIGEST"
+          python3 - "$P" "$BASE" "$DIGEST" <<'PYBUILD'
+          from pathlib import Path
+          import sys
+          p = Path(sys.argv[1])
+          old = "FROM " + sys.argv[2]
+          new = "FROM " + sys.argv[3]
+          s = p.read_text()
+          assert s.count(old) == 1
+          assert "@sha256:" in new
+          p.write_text(s.replace(old, new, 1))
+          PYBUILD
+          mkdir -p pkgs
+          printf '%s\n' "$DIGEST" > pkgs/BUILDER-IMAGE
+          echo "PASS: canonical Nura builder resolved to immutable digest"
+
+      - name: Obtain upstream Linux source (no Samsung binaries)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p distfiles
+          BASE=$(sed -n 's/^_base="\(.*\)"/\1/p' pmos/aports/device/testing/linux-postmarketos-exynos9810/APKBUILD)
+          test -n "$BASE"
+          F="distfiles/linux-${BASE}.tar.gz"
+          for i in 1 2 3 4 5; do
+            if curl -fL --retry 3 --retry-delay 15 -H "Authorization: Bearer $GH_TOKEN" -o "$F.part" "https://github.com/torvalds/linux/archive/${BASE}.tar.gz"; then
+              mv "$F.part" "$F"
+              test -s "$F"
+              EXPECTED=$(awk -v name="$(basename "$F")" '$2 == name {print $1}' pmos/aports/device/testing/linux-postmarketos-exynos9810/APKBUILD)
+              [[ "$EXPECTED" =~ ^[a-f0-9]{128}$ ]]
+              ACTUAL=$(sha512sum "$F" | awk '{print $1}')
+              echo "Expected SHA512: $EXPECTED"
+              echo "Actual SHA512:   $ACTUAL"
+              printf '%s  %s\n' "$EXPECTED" "$F" | sha512sum -c -
+              echo "Kernel source retrieved."
+              exit 0
+            fi
+            sleep $((i * 15))
+          done
+          echo "Kernel source archive unavailable; do not substitute unpinned source." >&2
+          exit 1
+
+      - name: Build original family packages and LTE variant
+        run: |
+          set -euo pipefail
+          mkdir -p ci-root/build pkgs ccache ci-build-compat
+          # The upstream builder shells out to 'podman'. Ubuntu's hosted
+          # rootless podman can exit 127 when spawning a nested container;
+          # use the runner's preconfigured Docker daemon through a
+          # command-compatible wrapper, without editing upstream scripts.
+          cat > ci-build-compat/podman <<'SH'
+          #!/bin/sh
+          exec /usr/bin/docker "$@"
+          SH
+          chmod +x ci-build-compat/podman
+          docker info >/dev/null
+          # Print the exact upstream command being adapted. With one builder
+          # process on one Actions runner, flock/nice serve no useful purpose.
+          # They also hide the real container failure as exit status 127.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("work/duranium-build/contrib/samsung-gtactive3/build-apks.sh")
+          s = p.read_text()
+          anchor = 'flock "$LOCK" nice -n 19 podman run'
+          if s.count(anchor) != 1:
+              raise SystemExit("Unexpected upstream builder launch: " + "\n".join(x for x in s.splitlines() if "podman run" in x))
+          # Alpine abuild-keygen -i defaults to 'doas' when doas and sudo
+          # are absent. This disposable builder already runs as root; set
+          # SUDO to empty so it installs the test package key directly.
+          s = s.replace(anchor, 'podman run -e SUDO=')
+          # The disposable build container leaves root-owned APKs inside
+          # the host mktemp repo. Use sudo only to remove that directory
+          # after the signed packages have already been copied to PKGS.
+          cleanup = "trap 'rm -rf \"$work\"' EXIT"
+          if s.count(cleanup) != 1:
+              raise SystemExit("Unexpected upstream temp cleanup: " + "\\n".join(x for x in s.splitlines() if "trap " in x))
+          s = s.replace(cleanup, "trap 'sudo rm -rf \"$work\"' EXIT")
+          # Upstream creates a temporary /s/build.sh inside its builder.
+          # Expose its first failing command instead of an opaque status 127.
+          chmod = 'chmod +x "$work/build.sh"'
+          if s.count(chmod) != 1:
+              raise SystemExit("Cannot instrument upstream generated build.sh")
+          s = s.replace(chmod, chmod + '\n' + 'sed -i \'2i set -x\' "$work/build.sh"')
+          p.write_text(s)
+          print("CI-only: removed flock/nice, enabled generated shell tracing")
+          PY
+          export PATH="$PWD/ci-build-compat:$PATH"
+          command -v podman
+          podman --version
+          docker info --format 'Docker daemon: {{.ServerVersion}}'
+          # Upstream build-apks.sh constructs the builder image itself, so
+          # testing that image must happen only after it has been built.
+          echo "Tracing commands executed inside the upstream package builder."
+          GTA3_ROOT="$PWD/ci-root" PMAPORTS="$PWD/work/pmaports" PKGS="$PWD/pkgs" \
+            DISTFILES="$PWD/distfiles" CCACHE="$PWD/ccache" JOBS=4 \
+            sh -x work/duranium-build/contrib/samsung-gtactive3/build-apks.sh $(grep -Ev '^device/testing/gnome-shell-extension-' pmos/aports/BUILD)
+          test -n "$(find pkgs -maxdepth 1 -name 'linux-postmarketos-exynos9810-gtactive3-*.apk' -print -quit)"
+          test -n "$(find pkgs -maxdepth 1 -name 'device-samsung-gtactive3-*.apk' -print -quit)"
+          echo 'PASS: built LTE kernel DTB and device packages'
+
+
+      - name: Verify APKs and record exact upstream revisions for reproducible assembly
+        run: |
+          set -euo pipefail
+          python3 ci/t575-phosh-preflight.py packages pkgs
+          (
+            cd pkgs
+            sha256sum -- *.apk > SHA256SUMS
+          )
+          printf 'DURANIUM_UPSTREAM=%s\nPMAPORTS_UPSTREAM=%s\nDURANIUM_PATCHED_TREE=%s\nLOCAL_APORTS_TREE=%s\n' \
+            "$(cat pmos/duranium-build/BASE)" \
+            "$(git -C work/pmaports rev-parse HEAD)" \
+            "$(git -C work/duranium-build rev-parse HEAD^{tree})" \
+            "$(git rev-parse HEAD:pmos/aports)" > pkgs/UPSTREAM-REVISIONS
+          echo "PASSED: LTE APKs preserved, hash manifest and upstream provenance recorded"
+
+      - name: Upload compiled LTE APKs for independent Phosh image retries
+        uses: actions/upload-artifact@v4
+        with:
+          name: t575-power-development-apks-UNTESTED
+          path: |
+            pkgs/*.apk
+            pkgs/SHA256SUMS
+            pkgs/UPSTREAM-REVISIONS
+            pkgs/BUILDER-IMAGE
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
