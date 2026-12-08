@@ -27,7 +27,7 @@
 maintainer="dixonSolutions <203963471+dixonSolutions@users.noreply.github.com>"
 pkgname=linux-postmarketos-exynos9810
 pkgver=7.3.0_git20261021
-pkgrel=34
+pkgrel=35
 _commit="7ebdcc3552362021d011753f1061ede9695302c7"
 # torvalds/linux commit that gtactive3.patch applies to; base + patch
 # is the tree of _commit in the gtactive3-mainline kernel (scripts/pmos-export)
@@ -100,6 +100,7 @@ source="
 	t575-gpu-first-desktop.patch
 	t575-rt5665-calibration-recovery.patch
 	t575-s2idle-wfi.patch
+	t575-power-management.patch
 	$_config
 	"
 builddir="$srcdir/linux-$_base"
@@ -163,6 +164,7 @@ _dtb() {
 }
 
 sha512sums="
+eb41cd26046a614b892ea60824a5bb332f3b60473fc806645abcc0a175e672a85c89873a9307498b2c959e7b33e12ccbe6b6e9cf2eeb57966caaea1986d3539d  t575-power-management.patch
 25b063f48183c0fe7a9f17409a59e1d6c74911a182a9746933b354b738413d4793150a8901a2233383164204ec21a931b733acb7c69412e5522d6c99b05564f9  gtactive3lte_transport64.c
 30c3179b339133bf309fc98c27288730d6538d3a1b52a13ce286824464019fbd7b5ac917a7ecdf4f815e28312314f0b8e612537438dcb9558372f18bec7fb3e5  t575_tas2562_locked.c
 ef5fa9d02914b6a4bdda562006f259b803d2aba09b3c0620090adce3c3254d18db931049621fa24b5f811fd7bba540cb3902ce43b93d1b46624cc06140b6c7bb  t575-headphones.dtsi

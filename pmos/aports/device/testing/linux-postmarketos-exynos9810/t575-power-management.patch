@@ -1,0 +1,64 @@
+diff --git a/drivers/soc/samsung/exynos-pmu.c b/drivers/soc/samsung/exynos-pmu.c
+--- a/drivers/soc/samsung/exynos-pmu.c
++++ b/drivers/soc/samsung/exynos-pmu.c
+@@ -181,16 +181,39 @@
+ 
+ static void exynos9810_pmu_init(void)
+ {
+-	int i;
++	unsigned int value;
++	int i, ret, failures = 0;
+ 
+ 	if (!pmu_context || !pmu_context->pmureg)
+ 		return;
+ 
+-	for (i = 0; i < ARRAY_SIZE(exynos9810_cpu_pd_options); i++)
+-		regmap_update_bits(pmu_context->pmureg,
++	for (i = 0; i < ARRAY_SIZE(exynos9810_cpu_pd_options); i++) {
++		ret = regmap_update_bits(pmu_context->pmureg,
+ 				   exynos9810_cpu_pd_options[i].offset,
+ 				   exynos9810_cpu_pd_options[i].mask,
+ 				   exynos9810_cpu_pd_options[i].val);
++		if (ret) {
++			pr_err("T575 PMU: retention update %#x failed: %d\n",
++			       exynos9810_cpu_pd_options[i].offset, ret);
++			failures++;
++			continue;
++		}
++		ret = regmap_read(pmu_context->pmureg,
++				  exynos9810_cpu_pd_options[i].offset, &value);
++		if (ret) {
++			pr_err("T575 PMU: retention read %#x failed: %d\n",
++			       exynos9810_cpu_pd_options[i].offset, ret);
++			failures++;
++			continue;
++		}
++		if ((value & exynos9810_cpu_pd_options[i].mask) !=
++		    exynos9810_cpu_pd_options[i].val) {
++			pr_err("T575 PMU: retention mismatch %#x: read %#x\n",
++			       exynos9810_cpu_pd_options[i].offset, value);
++			failures++;
++		}
++	}
++	pr_info("T575 PMU: retention validation: %d failures\n", failures);
+ }
+ 
+ static const struct exynos_pmu_data exynos9810_pmu_data = {
+@@ -604,10 +627,15 @@
+ 	cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "soc/exynos-pmu:online",
+ 			  NULL, gs101_cpuhp_pmu_offline);
+ 
+-	if (pmu_context->pmu_data->cpupm_late_offline)
+-		cpuhp_setup_state_nocalls(CPUHP_AP_EXYNOS_PMU_DYING,
++	if (pmu_context->pmu_data->cpupm_late_offline) {
++		ret = cpuhp_setup_state_nocalls(CPUHP_AP_EXYNOS_PMU_DYING,
+ 					  "soc/exynos-pmu:dying",
+ 					  NULL, gs101_cpuhp_pmu_dying);
++		if (ret < 0)
++			pr_err("T575 PMU: late hotplug registration failed: %d\n", ret);
++		else
++			pr_info("T575 PMU: late hotplug callback registered\n");
++	}
+ 
+ 	/* register CPU PM notifiers for cpuidle */
+ 	cpu_pm_register_notifier(&gs101_cpu_pm_notifier);
