@@ -5,11 +5,11 @@ D=$(cd "${1:?Specify prepared Duranium directory}" && pwd)
 
 test "$(uname -m)" = x86_64
 
-NAME=apk-tools-static-3.0.9-r0.apk
+NAME=apk-tools-static-3.0.11-r0.apk
 
 OLD=677dddb435ca7d621ce9f8a1a404a4cedc631651fd025893c548c34a4ceecb19
 
-EXPECTED=0a1a0682375f66a83b7b903f6e4638ccfe312547d50d336b5f2be9fc391281be
+EXPECTED=4723d45bde5855ed0981547e92c17f4f0328f79fbdfda4aa47d769b9e03ff397
 
 URL="https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/$NAME"
 
@@ -70,11 +70,16 @@ assert s.count(old) == 1
 assert "APK_PIN=${APK_PIN-3.0.9-r0}" in s
 
 s = s.replace(old, new, 1)
+s = s.replace(
+    "APK_PIN=${APK_PIN-3.0.9-r0}",
+    "APK_PIN=${APK_PIN-3.0.11-r0}",
+    1
+)
 
 p.write_text(s)
 
 print("PASS: authenticated stable package checksum installed")
-print("PASS: APK Tools version remains 3.0.9-r0")
+print("PASS: APK Tools version updated to 3.0.11-r0")
 PY
 
 sh -n "$D/contrib/samsung-gtactive3/build-image.sh"
