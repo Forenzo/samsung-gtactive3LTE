@@ -70,6 +70,22 @@ assert s.count(old) == 1
 assert "APK_PIN=${APK_PIN-3.0.9-r0}" in s
 
 s = s.replace(old, new, 1)
+
+assert s.count("x86_64/3.0.9-r0)") == 1
+
+s = s.replace(
+    "x86_64/3.0.9-r0)",
+    "x86_64/3.0.11-r0)",
+    1
+)
+
+s = s.replace(
+    "https://cdn.alpinelinux.org/edge/main/",
+    "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/"
+)
+
+assert "x86_64/3.0.11-r0) sum=" + new in s
+
 s = s.replace(
     "APK_PIN=${APK_PIN-3.0.9-r0}",
     "APK_PIN=${APK_PIN-3.0.11-r0}",
