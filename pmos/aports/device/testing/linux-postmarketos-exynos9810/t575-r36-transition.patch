@@ -1,0 +1,28 @@
+diff --git a/drivers/soc/samsung/exynos-pmu.c b/drivers/soc/samsung/exynos-pmu.c
+--- a/drivers/soc/samsung/exynos-pmu.c
++++ b/drivers/soc/samsung/exynos-pmu.c
+@@ -493,7 +493,7 @@
+ /* Called from CPU PM notifier (CPUIdle code path) with IRQs disabled */
+ static int gs101_cpu_pmu_offline(void)
+ {
+-	int cpu;
++	int cpu, ret;
+ 
+ 	raw_spin_lock(&pmu_context->cpupm_lock);
+ 	cpu = smp_processor_id();
+@@ -509,10 +509,13 @@
+ 		return NOTIFY_OK;
+ 	}
+ 
+-	__gs101_cpu_pmu_offline(cpu);
++	ret = __gs101_cpu_pmu_offline(cpu);
++	if (ret)
++		__gs101_cpu_pmu_online(cpu);
++
+ 	raw_spin_unlock(&pmu_context->cpupm_lock);
+ 
+-	return NOTIFY_OK;
++	return ret ? NOTIFY_BAD : NOTIFY_OK;
+ }
+ 
+ /* Called from CPU hot plug callback with IRQs enabled */
