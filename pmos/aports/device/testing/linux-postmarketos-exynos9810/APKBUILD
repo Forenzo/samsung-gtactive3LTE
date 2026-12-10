@@ -27,7 +27,7 @@
 maintainer="dixonSolutions <203963471+dixonSolutions@users.noreply.github.com>"
 pkgname=linux-postmarketos-exynos9810
 pkgver=7.3.0_git20261021
-pkgrel=36
+pkgrel=37
 _commit="7ebdcc3552362021d011753f1061ede9695302c7"
 # torvalds/linux commit that gtactive3.patch applies to; base + patch
 # is the tree of _commit in the gtactive3-mainline kernel (scripts/pmos-export)
@@ -102,6 +102,7 @@ source="
 	t575-s2idle-wfi.patch
 	t575-power-management.patch
 	t575-r36-transition.patch
+	t575-r37-power.patch
 	$_config
 	"
 builddir="$srcdir/linux-$_base"
@@ -176,5 +177,6 @@ ff58a2b0b01152cb2f1f8c27ccc8fb46ebbb1d2de257ab338351d7823b39dac9fb28b7ee57f640ab
 163c77861909ffda0f1cc0dd735e8a3304e0e38001d6549d16bdbcf0ecbd6737977c4b8a68ee934fa428ba87e3f658efd5a730f9066cb74a6c17f658e1864333  t575-s2idle-wfi.patch
 eb41cd26046a614b892ea60824a5bb332f3b60473fc806645abcc0a175e672a85c89873a9307498b2c959e7b33e12ccbe6b6e9cf2eeb57966caaea1986d3539d  t575-power-management.patch
 4df5110645357c395412a96f589470a6a4c5941b137b851571e9f34519c47cbd038878abc7c4fc88ecf6a2cc2d04567b140dcd1cc2c280f8897fc0d2e0b8ab98  t575-r36-transition.patch
+3e448da4eafa39ddec788503c6c9ea8771003e5237a74555ba75d16e02101911073f1e159e5e6a970b9c93638e616dc26fa4c4d4a0c7d803dd71752bc41593b8  t575-r37-power.patch
 df0a04b5964f09001732576dad68e55664bbf20a74ed2c2b60c4917caf1303e10369ff68f5f7a9a2f3a6c25b8baf158a4ae57c909311508d7c8494d5cc084e0a  config-postmarketos-exynos9810.aarch64
 "
