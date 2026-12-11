@@ -118,7 +118,6 @@ jobs:
           echo "PASS: canonical Nura builder resolved to immutable digest"
 
       - name: Identify pinned Linux source
-        if: false
         id: kernel-source
         run: |
           BASE=$(sed -n 's/^_base="\(.*\)"/\1/p' pmos/aports/device/testing/linux-postmarketos-exynos9810/APKBUILD)
@@ -126,7 +125,6 @@ jobs:
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
 
       - name: Restore incremental Kbuild workspace
-        if: false
         uses: actions/cache/restore@v4
         with:
           path: kbuild-cache
@@ -135,14 +133,12 @@ jobs:
             t575-native-kbuild-v1-${{ steps.kernel-source.outputs.base }}-${{ hashFiles('pkgs/BUILDER-IMAGE', 'pmos/aports/device/testing/linux-postmarketos-exynos9810/config-postmarketos-exynos9810.aarch64', 'ci/t575-native-incremental.py') }}-
 
       - name: Restore Linux source archive
-        if: false
         uses: actions/cache@v4
         with:
           path: distfiles/linux-${{ steps.kernel-source.outputs.base }}.tar.gz
           key: t575-linux-source-${{ steps.kernel-source.outputs.base }}
 
       - name: Obtain upstream Linux source (no Samsung binaries)
-        if: false
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -178,7 +174,6 @@ jobs:
           exit 1
 
       - name: Build only kernel and its DTB subpackages
-        if: false
         run: |
           set -euo pipefail
           mkdir -p ci-root/build pkgs ccache ci-build-compat kbuild-cache
@@ -248,7 +243,7 @@ jobs:
 
 
       - name: Normalize incremental cache ownership and report size
-        if: false
+        if: always()
         run: |
           if test -d kbuild-cache; then
             sudo chown -R "$(id -u):$(id -g)" kbuild-cache
@@ -257,7 +252,6 @@ jobs:
           fi
 
       - name: Verify APKs and record exact upstream revisions for reproducible assembly
-        if: false
         run: |
           set -euo pipefail
           P=pmos/aports/device/testing/linux-postmarketos-exynos9810/APKBUILD
@@ -278,7 +272,6 @@ jobs:
           echo "PASSED: LTE APKs preserved, hash manifest and upstream provenance recorded"
 
       - name: Upload kernel APKs for modular updates
-        if: false
         uses: actions/upload-artifact@v4
         with:
           name: t575-power-development-apks-UNTESTED
@@ -293,7 +286,6 @@ jobs:
           retention-days: 14
 
       - name: Save incremental Kbuild workspace
-        if: false
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
