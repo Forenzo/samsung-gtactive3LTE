@@ -74,6 +74,28 @@ jobs:
           assert "@sha256:" in new
           p.write_text(s.replace(old, new, 1))
           PYBUILD
+          python3 - "$P" <<'PYNATIVE'
+          from pathlib import Path
+          import sys
+          import re
+
+          p = Path(sys.argv[1])
+          s = p.read_text()
+
+          for cross, native in (
+              ("gcc-aarch64", "gcc"),
+              ("binutils-aarch64", "binutils"),
+          ):
+              s, n = re.subn(
+                  r"\b" + cross + r"\b",
+                  native,
+                  s
+              )
+              assert n == 1, cross
+
+          p.write_text(s)
+          print("PASS: native ARM64 compiler dependencies")
+          PYNATIVE
           mkdir -p pkgs
           printf '%s\n' "$DIGEST" > pkgs/BUILDER-IMAGE
           echo "PASS: canonical Nura builder resolved to immutable digest"

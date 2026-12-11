@@ -21,7 +21,7 @@ s = s[:start] + r"""_t575_make() {
 }
 
 build() {
-    unset LDFLAGS
+    unset LDFLAGS CROSS_COMPILE
     test "$(uname -m)" = aarch64 || return 1
     test -d /t575-kbuild || return 1
     mkdir -p /t575-kbuild/src /t575-kbuild/obj /t575-kbuild/ccache
