@@ -86,6 +86,27 @@ jobs:
           printf '%s\n' "$DIGEST" > pkgs/BUILDER-IMAGE
           echo "PASS: canonical Nura builder resolved to immutable digest"
 
+      - name: Restore persistent compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ccache
+          key: t575-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            t575-ccache-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Identify pinned Linux source
+        id: kernel-source
+        run: |
+          BASE=$(sed -n 's/^_base="\(.*\)"/\1/p' pmos/aports/device/testing/linux-postmarketos-exynos9810/APKBUILD)
+          test -n "$BASE"
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Linux source archive
+        uses: actions/cache@v4
+        with:
+          path: distfiles/linux-${{ steps.kernel-source.outputs.base }}.tar.gz
+          key: t575-linux-source-${{ steps.kernel-source.outputs.base }}
+
       - name: Obtain upstream Linux source (no Samsung binaries)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -95,6 +116,14 @@ jobs:
           BASE=$(sed -n 's/^_base="\(.*\)"/\1/p' pmos/aports/device/testing/linux-postmarketos-exynos9810/APKBUILD)
           test -n "$BASE"
           F="distfiles/linux-${BASE}.tar.gz"
+          if test -s "$F"; then
+            EXPECTED=$(awk -v name="$(basename "$F")" '$2 == name {print $1}' pmos/aports/device/testing/linux-postmarketos-exynos9810/APKBUILD)
+            if [[ "$EXPECTED" =~ ^[a-f0-9]{128}$ ]] && printf '%s  %s\n' "$EXPECTED" "$F" | sha512sum -c -; then
+              echo "PASS: cached Linux source verified"
+              exit 0
+            fi
+            rm -f "$F"
+          fi
           for i in 1 2 3 4 5; do
             if curl -fL --retry 3 --retry-delay 15 -H "Authorization: Bearer $GH_TOKEN" -o "$F.part" "https://github.com/torvalds/linux/archive/${BASE}.tar.gz"; then
               mv "$F.part" "$F"
@@ -171,6 +200,17 @@ jobs:
           test -n "$(find pkgs -maxdepth 1 -name 'device-samsung-gtactive3-*.apk' -print -quit)"
           echo 'PASS: built LTE kernel DTB and device packages'
 
+
+      - name: Report compiler cache usage
+        if: always()
+        run: |
+          if test -d ccache; then
+            sudo chown -R "$(id -u):$(id -g)" ccache
+            du -sh ccache
+            find ccache -type f | wc -l
+            sudo apt-get install -yq --no-install-recommends ccache
+            CCACHE_DIR="$PWD/ccache" ccache --show-stats || true
+          fi
 
       - name: Verify APKs and record exact upstream revisions for reproducible assembly
         run: |

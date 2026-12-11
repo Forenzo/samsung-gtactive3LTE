@@ -1,0 +1,491 @@
+diff --git a/drivers/soc/samsung/exynos-pmu.c b/drivers/soc/samsung/exynos-pmu.c
+index 2a96dac..c2b6a7e 100644
+--- a/drivers/soc/samsung/exynos-pmu.c
++++ b/drivers/soc/samsung/exynos-pmu.c
+@@ -6,6 +6,9 @@
+ // Exynos - CPU PMU(Power Management Unit) support
+ 
+ #include <linux/array_size.h>
++#include <linux/moduleparam.h>
++#include <linux/cpu.h>
++#include <linux/ratelimit.h>
+ #include <linux/bitmap.h>
+ #include <linux/cpuhotplug.h>
+ #include <linux/cpu_pm.h>
+@@ -131,13 +134,59 @@ static const struct regmap_config regmap_pmu_intr = {
+ #include <asm/cputype.h>
+ #include <asm/smp_plat.h>
+ 
+-static unsigned int exynos9810_physical_cpu(unsigned int cpu)
++/* Immutable after probe; no DT traversal in the atomic idle path. */
++static unsigned int exynos9810_cpu_map[8];
++static bool exynos9810_retention_ready;
++static bool exynos9810_idle_ready;
++static bool exynos9810_idle_fault;
++static bool exynos9810_c2_enabled;
++static unsigned long exynos9810_idle_armed;
++module_param_named(t575_c2, exynos9810_c2_enabled, bool, 0644);
++module_param_named(t575_idle_ready, exynos9810_idle_ready, bool, 0444);
++module_param_named(t575_idle_fault, exynos9810_idle_fault, bool, 0444);
++module_param_named(t575_retention_ready, exynos9810_retention_ready, bool, 0444);
++MODULE_PARM_DESC(t575_c2, "Allow experimental Exynos9810 runtime C2");
++
++static int exynos9810_init_cpu_map(void)
+ {
+-	u64 hwid = cpu_logical_map(cpu);
+-	unsigned int cluster = MPIDR_AFFINITY_LEVEL(hwid, 1);
+-	unsigned int core = MPIDR_AFFINITY_LEVEL(hwid, 0);
++	unsigned long seen = 0;
++	unsigned int cpu, cluster, core, phys;
++	struct device_node *np;
++	u64 hwid;
++	bool little;
++
++	if (num_possible_cpus() != 8)
++		return -EINVAL;
++
++	for_each_possible_cpu(cpu) {
++		if (cpu >= ARRAY_SIZE(exynos9810_cpu_map))
++			return -EINVAL;
++		np = of_get_cpu_node(cpu, NULL);
++		if (!np)
++			return -EINVAL;
++		little = of_device_is_compatible(np, "arm,cortex-a55");
++		of_node_put(np);
++		hwid = cpu_logical_map(cpu);
++		cluster = MPIDR_AFFINITY_LEVEL(hwid, 1);
++		core = MPIDR_AFFINITY_LEVEL(hwid, 0);
++		if (cluster != (little ? 0 : 1) || core >= 4 ||
++		    MPIDR_AFFINITY_LEVEL(hwid, 3) ||
++		    MPIDR_AFFINITY_LEVEL(hwid, 2) ||
++		    (hwid & ~0x103ULL))
++			return -EINVAL;
++		phys = cluster * 4 + core;
++		if (test_and_set_bit(phys, &seen))
++			return -EINVAL;
++		exynos9810_cpu_map[cpu] = phys;
++		pr_info("T575 PMU: CPU%u MPIDR=%#llx physical=%u\n",
++			cpu, (unsigned long long)hwid, phys);
++	}
++	return seen == 0xff ? 0 : -EINVAL;
++}
+ 
+-	return (cluster << 2) | core;
++static unsigned int exynos9810_physical_cpu(unsigned int cpu)
++{
++	return exynos9810_cpu_map[cpu];
+ }
+ 
+ static unsigned int exynos9810_cpupm_intr_bit(unsigned int cpu)
+@@ -230,9 +279,66 @@ static void exynos9810_pmu_init(void)
+ 			failures++;
+ 		}
+ 	}
++	exynos9810_retention_ready = !failures;
+ 	pr_info("T575 PMU: retention validation: %d failures\n", failures);
+ }
+ 
++
++/*
++ * Exynos9810 CPU and NONCPU status registers.
++ * Offsets and masks derived from Samsung's PMUCAL CPU tables.
++ */
++static int t575_power_status_get(char *buffer,
++				const struct kernel_param *kp)
++{
++	static const unsigned int offsets[] = {
++		0x2024, 0x202c, 0x2034, 0x203c,
++		0x2004, 0x200c, 0x2014, 0x201c,
++		0x204c, 0x2044,
++	};
++	unsigned int value;
++	int i, ret, len = 0;
++
++	if (!pmu_context || !pmu_context->pmureg)
++		return -ENODEV;
++
++	if (!pmu_context->pmu_data || pmu_context->pmu_data->cpupm_intr_bit != exynos9810_cpupm_intr_bit)
++		return -ENODEV;
++
++	for (i = 0; i < ARRAY_SIZE(offsets); i++) {
++		ret = regmap_read(pmu_context->pmureg,
++				  offsets[i], &value);
++		if (ret) {
++			len += scnprintf(buffer + len,
++					 PAGE_SIZE - len,
++					 "%s%d: read error %d\n",
++					 i < 8 ? "CPU" : "Cluster",
++					 i < 8 ? i : i - 8, ret);
++			continue;
++		}
++
++		len += scnprintf(buffer + len, PAGE_SIZE - len,
++				 "%s%d: %s raw=0x%08x\n",
++				 i < 8 ? "CPU" : "Cluster",
++				 i < 8 ? i : i - 8,
++				 (value & 0xf) == 0xf ? "ON" :
++				 (value & 0xf) == 0 ? "OFF" :
++				 "TRANSITION/OTHER",
++				 value);
++	}
++
++	return len;
++}
++
++static const struct kernel_param_ops t575_power_status_ops = {
++	.get = t575_power_status_get,
++};
++
++module_param_cb(t575_power_status, &t575_power_status_ops,
++		NULL, 0444);
++MODULE_PARM_DESC(t575_power_status,
++		 "Read-only Exynos9810 CPU and cluster power status");
++
+ static const struct exynos_pmu_data exynos9810_pmu_data = {
+ 	.pmu_cpuhp = true,
+ 	.cpupm_intr_bit = exynos9810_cpupm_intr_bit,
+@@ -380,34 +486,51 @@ static int __gs101_cpu_pmu_online(unsigned int cpu)
+ {
+ 	const struct exynos_pmu_data *data = pmu_context->pmu_data;
+ 	u32 reg, mask;
+-
+-	/* clear cpu inform hint */
+-	regmap_write(pmu_context->pmureg,
+-		     GS101_CPU_INFORM(data->cpupm_intr_bit ?
+-				     exynos9810_physical_cpu(cpu) : cpu),
+-		     CPU_INFORM_CLEAR);
++	int ret, error = 0;
+ 
+ 	mask = BIT(cpupm_intr_bit(cpu));
+ 
+-	regmap_update_bits(pmu_context->pmuintrgen, GS101_GRP2_INTR_BID_ENABLE,
+-			   mask, 0);
+-
+-	regmap_read(pmu_context->pmuintrgen, GS101_GRP2_INTR_BID_UPEND, &reg);
+-
+-	regmap_write(pmu_context->pmuintrgen, GS101_GRP2_INTR_BID_CLEAR,
+-		     reg & mask);
++	ret = regmap_write(pmu_context->pmureg,
++			   GS101_CPU_INFORM(data->cpupm_intr_bit ?
++					    exynos9810_physical_cpu(cpu) : cpu),
++			   CPU_INFORM_CLEAR);
++	if (ret)
++		error = ret;
++
++	ret = regmap_update_bits(pmu_context->pmuintrgen,
++				 GS101_GRP2_INTR_BID_ENABLE,
++				 mask, 0);
++	if (ret && !error)
++		error = ret;
++
++	ret = regmap_read(pmu_context->pmuintrgen,
++			  GS101_GRP2_INTR_BID_UPEND, &reg);
++	if (!ret) {
++		if (reg & mask)
++			ret = regmap_write(pmu_context->pmuintrgen,
++					   GS101_GRP2_INTR_BID_CLEAR,
++					   mask);
++	}
++	if (ret && !error)
++		error = ret;
+ 
+-	if (data->cpupm_event_en)
+-		regmap_update_bits(pmu_context->pmureg, data->cpupm_event_en,
+-				   mask, 0);
++	if (data->cpupm_event_en) {
++		ret = regmap_update_bits(pmu_context->pmureg,
++					 data->cpupm_event_en,
++					 mask, 0);
++		if (ret && !error)
++			error = ret;
++	}
+ 
+-	return 0;
++	return error;
+ }
+ 
+ /* Called from CPU PM notifier (CPUIdle code path) with IRQs disabled */
+ static int gs101_cpu_pmu_online(void)
+ {
+-	int cpu;
++	int cpu, ret;
++	bool exynos = pmu_context->pmu_data->cpupm_intr_bit ==
++		      exynos9810_cpupm_intr_bit;
+ 
+ 	raw_spin_lock(&pmu_context->cpupm_lock);
+ 
+@@ -417,8 +540,16 @@ static int gs101_cpu_pmu_online(void)
+ 	}
+ 
+ 	cpu = smp_processor_id();
+-	__gs101_cpu_pmu_online(cpu);
++	if (exynos && !test_and_clear_bit(cpu, &exynos9810_idle_armed)) {
++		raw_spin_unlock(&pmu_context->cpupm_lock);
++		return NOTIFY_OK;
++	}
++	ret = __gs101_cpu_pmu_online(cpu);
++	if (ret && exynos)
++		exynos9810_idle_fault = true;
+ 	raw_spin_unlock(&pmu_context->cpupm_lock);
++	if (ret)
++		pr_err_ratelimited("PMU: CPU%d idle restore failed: %d\n", cpu, ret);
+ 
+ 	return NOTIFY_OK;
+ }
+@@ -427,16 +558,22 @@ static int gs101_cpu_pmu_online(void)
+ static int gs101_cpuhp_pmu_online(unsigned int cpu)
+ {
+ 	unsigned long flags;
++	int ret;
+ 
+ 	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
+ 
+-	__gs101_cpu_pmu_online(cpu);
++	ret = __gs101_cpu_pmu_online(cpu);
++	if (ret && pmu_context->pmu_data->cpupm_intr_bit ==
++	    exynos9810_cpupm_intr_bit)
++		exynos9810_idle_fault = true;
+ 	/*
+ 	 * Mark this CPU as having finished the hotplug.
+ 	 * This means this CPU can now enter C2 idle state.
+ 	 */
+ 	clear_bit(cpu, pmu_context->in_cpuhp);
+ 	raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
++	if (ret)
++		pr_err_ratelimited("PMU: CPU%u hotplug restore failed: %d\n", cpu, ret);
+ 
+ 	return 0;
+ }
+@@ -447,57 +584,80 @@ static int __gs101_cpu_pmu_offline(unsigned int cpu)
+ {
+ 	const struct exynos_pmu_data *data = pmu_context->pmu_data;
+ 	u32 reg, mask;
++	int ret;
+ 
+-	/* set cpu inform hint */
+-	regmap_write(pmu_context->pmureg,
+-		     GS101_CPU_INFORM(data->cpupm_intr_bit ?
+-				     exynos9810_physical_cpu(cpu) : cpu),
+-		     CPU_INFORM_C2);
++	ret = regmap_write(pmu_context->pmureg,
++			   GS101_CPU_INFORM(data->cpupm_intr_bit ?
++					    exynos9810_physical_cpu(cpu) : cpu),
++			   CPU_INFORM_C2);
++	if (ret)
++		return ret;
+ 
+ 	mask = BIT(cpupm_intr_bit(cpu));
+-	if (data->cpupm_event_en) {
+-		int ret;
+ 
++	if (data->cpupm_event_en) {
+ 		ret = regmap_read(pmu_context->pmuintrgen,
+ 				  GS101_GRP2_INTR_BID_UPEND, &reg);
+ 		if (ret)
+ 			return ret;
++
+ 		if (reg & mask) {
+ 			ret = regmap_write(pmu_context->pmuintrgen,
+-					   GS101_GRP2_INTR_BID_CLEAR, mask);
++					   GS101_GRP2_INTR_BID_CLEAR,
++					   mask);
+ 			if (ret)
+ 				return ret;
+ 		}
+ 	}
+-	regmap_update_bits(pmu_context->pmuintrgen, GS101_GRP2_INTR_BID_ENABLE,
+-			   mask, mask);
+ 
+-	regmap_read(pmu_context->pmuintrgen, GS101_GRP1_INTR_BID_UPEND, &reg);
+-	regmap_write(pmu_context->pmuintrgen, GS101_GRP1_INTR_BID_CLEAR,
+-		     reg & mask);
++	ret = regmap_update_bits(pmu_context->pmuintrgen,
++				 GS101_GRP2_INTR_BID_ENABLE,
++				 mask, mask);
++	if (ret)
++		return ret;
+ 
+-	if (data->cpupm_event_en) {
+-		regmap_update_bits(pmu_context->pmureg, data->cpupm_event_en,
+-				   mask, mask);
+-		return 0;
+-	}
++	ret = regmap_read(pmu_context->pmuintrgen,
++			  GS101_GRP1_INTR_BID_UPEND, &reg);
++	if (ret)
++		return ret;
+ 
+-	mask = (BIT(cpu + 8));
+-	regmap_read(pmu_context->pmuintrgen, GS101_GRP1_INTR_BID_UPEND, &reg);
+-	regmap_write(pmu_context->pmuintrgen, GS101_GRP1_INTR_BID_CLEAR,
+-		     reg & mask);
++	ret = regmap_write(pmu_context->pmuintrgen,
++			   GS101_GRP1_INTR_BID_CLEAR, reg & mask);
++	if (ret)
++		return ret;
+ 
+-	return 0;
++	if (data->cpupm_event_en)
++		return regmap_update_bits(pmu_context->pmureg,
++					  data->cpupm_event_en,
++					  mask, mask);
++
++	mask = BIT(cpu + 8);
++
++	ret = regmap_read(pmu_context->pmuintrgen,
++			  GS101_GRP1_INTR_BID_UPEND, &reg);
++	if (ret)
++		return ret;
++
++	return regmap_write(pmu_context->pmuintrgen,
++			    GS101_GRP1_INTR_BID_CLEAR, reg & mask);
+ }
+ 
+ /* Called from CPU PM notifier (CPUIdle code path) with IRQs disabled */
+ static int gs101_cpu_pmu_offline(void)
+ {
+ 	int cpu, ret;
++	bool exynos = pmu_context->pmu_data->cpupm_intr_bit ==
++		      exynos9810_cpupm_intr_bit;
+ 
+ 	raw_spin_lock(&pmu_context->cpupm_lock);
+ 	cpu = smp_processor_id();
+ 
++	if (exynos && (!READ_ONCE(exynos9810_c2_enabled) ||
++	    !exynos9810_idle_ready || exynos9810_idle_fault)) {
++		raw_spin_unlock(&pmu_context->cpupm_lock);
++		return NOTIFY_BAD;
++	}
++
+ 	if (test_bit(cpu, pmu_context->in_cpuhp)) {
+ 		raw_spin_unlock(&pmu_context->cpupm_lock);
+ 		return NOTIFY_BAD;
+@@ -506,12 +666,20 @@ static int gs101_cpu_pmu_offline(void)
+ 	/* Ignore CPU_PM_ENTER event in reboot or suspend sequence. */
+ 	if (pmu_context->sys_insuspend || pmu_context->sys_inreboot) {
+ 		raw_spin_unlock(&pmu_context->cpupm_lock);
+-		return NOTIFY_OK;
++		return exynos ? NOTIFY_BAD : NOTIFY_OK;
+ 	}
+ 
+ 	ret = __gs101_cpu_pmu_offline(cpu);
+-	if (ret)
+-		__gs101_cpu_pmu_online(cpu);
++	if (ret) {
++		int restore = __gs101_cpu_pmu_online(cpu);
++
++		if (exynos)
++			exynos9810_idle_fault = true;
++		pr_err_ratelimited("PMU: CPU%d idle prepare failed: %d, restore: %d\n",
++				   cpu, ret, restore);
++	} else if (exynos) {
++		set_bit(cpu, &exynos9810_idle_armed);
++	}
+ 
+ 	raw_spin_unlock(&pmu_context->cpupm_lock);
+ 
+@@ -616,6 +784,8 @@ static int setup_cpuhp_and_cpuidle(struct device *dev)
+ 		 * phandle just issue a warning rather than fail to probe.
+ 		 */
+ 		dev_warn(dev, "pmu-intr-gen syscon unavailable\n");
++		if (pmu_context->pmu_data->cpupm_intr_bit == exynos9810_cpupm_intr_bit)
++			return cpu_pm_register_notifier(&gs101_cpu_pm_notifier);
+ 		return 0;
+ 	}
+ 
+@@ -625,6 +795,8 @@ static int setup_cpuhp_and_cpuidle(struct device *dev)
+ 	 * syscon provided regmap.
+ 	 */
+ 	ret = of_address_to_resource(intr_gen_node, 0, &intrgen_res);
++	if (ret)
++		return ret;
+ 	virt_addr = devm_ioremap(dev, intrgen_res.start,
+ 				 resource_size(&intrgen_res));
+ 	if (!virt_addr)
+@@ -643,7 +815,7 @@ static int setup_cpuhp_and_cpuidle(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	pmu_context->in_cpuhp = devm_bitmap_zalloc(dev, num_possible_cpus(),
++	pmu_context->in_cpuhp = devm_bitmap_zalloc(dev, nr_cpu_ids,
+ 						   GFP_KERNEL);
+ 	if (!pmu_context->in_cpuhp)
+ 		return -ENOMEM;
+@@ -653,24 +825,44 @@ static int setup_cpuhp_and_cpuidle(struct device *dev)
+ 		gs101_cpuhp_pmu_online(cpu);
+ 
+ 	/* register CPU hotplug callbacks */
+-	cpuhp_setup_state(CPUHP_BP_PREPARE_DYN,	"soc/exynos-pmu:prepare",
++	ret = cpuhp_setup_state(CPUHP_BP_PREPARE_DYN,	"soc/exynos-pmu:prepare",
+ 			  gs101_cpuhp_pmu_online, NULL);
++	if (ret < 0) {
++		dev_err(dev, "CPU hotplug prepare registration failed: %d\n", ret);
++		exynos9810_idle_fault = true;
++	}
+ 
+-	cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "soc/exynos-pmu:online",
++	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "soc/exynos-pmu:online",
+ 			  NULL, gs101_cpuhp_pmu_offline);
++	if (ret < 0) {
++		dev_err(dev, "CPU hotplug offline registration failed: %d\n", ret);
++		exynos9810_idle_fault = true;
++	}
+ 
+ 	if (pmu_context->pmu_data->cpupm_late_offline) {
+ 		ret = cpuhp_setup_state_nocalls(CPUHP_AP_EXYNOS_PMU_DYING,
+ 					  "soc/exynos-pmu:dying",
+ 					  NULL, gs101_cpuhp_pmu_dying);
+-		if (ret < 0)
++		if (ret < 0) {
++			exynos9810_idle_fault = true;
+ 			pr_err("T575 PMU: late hotplug registration failed: %d\n", ret);
+-		else
++		} else
+ 			pr_info("T575 PMU: late hotplug callback registered\n");
+ 	}
+ 
+-	/* register CPU PM notifiers for cpuidle */
+-	cpu_pm_register_notifier(&gs101_cpu_pm_notifier);
++	/* Register CPU PM notifiers only after the hardware path is ready. */
++	ret = cpu_pm_register_notifier(&gs101_cpu_pm_notifier);
++	if (ret) {
++		dev_err(dev, "CPU PM notifier registration failed: %d\n", ret);
++	} else if (pmu_context->pmu_data->cpupm_intr_bit ==
++		   exynos9810_cpupm_intr_bit) {
++		unsigned long flags;
++
++		raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
++		exynos9810_idle_ready = exynos9810_retention_ready &&
++				       !exynos9810_idle_fault;
++		raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
++	}
+ 	register_reboot_notifier(&exynos_cpupm_reboot_nb);
+ 	return 0;
+ }
+@@ -733,13 +925,25 @@ static int exynos_pmu_probe(struct platform_device *pdev)
+ 	pmu_context->sys_inreboot = false;
+ 	pmu_context->sys_insuspend = false;
+ 
++	if (pmu_context->pmu_data == &exynos9810_pmu_data) {
++		ret = exynos9810_init_cpu_map();
++		if (ret) {
++			dev_err(dev, "T575 PMU: invalid CPU affinity map; disabling ACPM CPU callbacks\n");
++			cpu_pm_register_notifier(&gs101_cpu_pm_notifier);
++			goto skip_cpupm;
++		}
++		exynos9810_pmu_init();
++	}
++
+ 	if (pmu_context->pmu_data && pmu_context->pmu_data->pmu_cpuhp) {
+ 		ret = setup_cpuhp_and_cpuidle(dev);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
+-	if (pmu_context->pmu_data && pmu_context->pmu_data->pmu_init)
++skip_cpupm:
++	if (pmu_context->pmu_data && pmu_context->pmu_data->pmu_init &&
++	    pmu_context->pmu_data != &exynos9810_pmu_data)
+ 		pmu_context->pmu_data->pmu_init();
+ 
+ 	platform_set_drvdata(pdev, pmu_context);
