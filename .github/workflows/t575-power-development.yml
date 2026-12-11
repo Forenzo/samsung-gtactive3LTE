@@ -96,6 +96,12 @@ jobs:
 
           p.write_text(s)
           print("PASS: native ARM64 compiler dependencies")
+          s = p.read_text()
+          anchor = "RUN apk add --no-cache"
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, anchor + " rsync", 1)
+          p.write_text(s)
+          print("PASS: rsync added to native builder")
           PYNATIVE
           docker build \
             -t t575-native-preflight \
@@ -108,6 +114,10 @@ jobs:
             gcc --version
             ld --version
             ccache --version
+            rsync --version
+            for tool in gcc ld as make pahole rsync ccache; do
+              command -v "$tool" || exit 1
+            done
             printf "int main(void) { return 0; }" > /tmp/test.c
             gcc /tmp/test.c -o /tmp/test
             /tmp/test
