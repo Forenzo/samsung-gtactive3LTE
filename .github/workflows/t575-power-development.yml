@@ -1,17 +1,8 @@
-# One-shot SM-T575 full graphical Duranium/Phosh preview.
-# Uses the upstream working Wi-Fi kernel source and userspace, but the LTE
-# DTB, LTE board identity and the bootloader-on G3D power workaround.
-# Builds an image only. DOES NOT install, flash, sign or publish updates.
+# Native ARM64 incremental kernel development; no system image assembly.
 name: t575-power-development
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - work/t575-power-1.1
-    paths:
-      - 'pmos/aports/device/testing/linux-postmarketos-exynos9810/**'
-      - '.github/workflows/t575-power-development.yml'
 
 permissions:
   contents: read
@@ -22,8 +13,8 @@ concurrency:
 
 jobs:
   build-lte-apks:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -48,14 +39,14 @@ jobs:
           print("PASS: LTE image publishing still disabled")
           PY
 
-      - name: Free space and enable ARM64 image assembly
+      - name: Prepare native ARM64 runner
         run: |
           set -euo pipefail
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift
           sudo docker system prune -af || true
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends qemu-user-static binfmt-support erofs-utils zstd podman gnupg
-          ls /proc/sys/fs/binfmt_misc/ | grep -i aarch64
+          sudo apt-get install -yq --no-install-recommends gnupg zstd
+          test "$(uname -m)" = aarch64
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           df -h /
 
@@ -68,7 +59,8 @@ jobs:
           P=work/duranium-build/contrib/samsung-gtactive3/pkgbuilder.Containerfile
           BASE=gitlab.nura.eco:5050/nura/nura-oci:edge
           grep -Fxq "FROM $BASE" "$P"
-          docker pull "$BASE"
+          docker pull --platform linux/arm64 "$BASE"
+          test "$(docker image inspect --format '{{.Architecture}}' "$BASE")" = arm64
           DIGEST=$(docker image inspect --format '{{index .RepoDigests 0}}' "$BASE")
           test -n "$DIGEST"
           python3 - "$P" "$BASE" "$DIGEST" <<'PYBUILD'
@@ -86,20 +78,20 @@ jobs:
           printf '%s\n' "$DIGEST" > pkgs/BUILDER-IMAGE
           echo "PASS: canonical Nura builder resolved to immutable digest"
 
-      - name: Restore persistent compiler cache
-        uses: actions/cache@v4
-        with:
-          path: ccache
-          key: t575-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            t575-ccache-v1-${{ runner.os }}-${{ runner.arch }}-
-
       - name: Identify pinned Linux source
         id: kernel-source
         run: |
           BASE=$(sed -n 's/^_base="\(.*\)"/\1/p' pmos/aports/device/testing/linux-postmarketos-exynos9810/APKBUILD)
           test -n "$BASE"
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
+
+      - name: Restore incremental Kbuild workspace
+        uses: actions/cache/restore@v4
+        with:
+          path: kbuild-cache
+          key: t575-native-kbuild-v1-${{ steps.kernel-source.outputs.base }}-${{ hashFiles('pkgs/BUILDER-IMAGE', 'pmos/aports/device/testing/linux-postmarketos-exynos9810/config-postmarketos-exynos9810.aarch64', 'ci/t575-native-incremental.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            t575-native-kbuild-v1-${{ steps.kernel-source.outputs.base }}-${{ hashFiles('pkgs/BUILDER-IMAGE', 'pmos/aports/device/testing/linux-postmarketos-exynos9810/config-postmarketos-exynos9810.aarch64', 'ci/t575-native-incremental.py') }}-
 
       - name: Restore Linux source archive
         uses: actions/cache@v4
@@ -142,16 +134,27 @@ jobs:
           echo "Kernel source archive unavailable; do not substitute unpinned source." >&2
           exit 1
 
-      - name: Build original family packages and LTE variant
+      - name: Build only kernel and its DTB subpackages
         run: |
           set -euo pipefail
-          mkdir -p ci-root/build pkgs ccache ci-build-compat
+          mkdir -p ci-root/build pkgs ccache ci-build-compat kbuild-cache
+          sudo chown -R "$(id -u):$(id -g)" kbuild-cache
+          chmod -R a+rwX kbuild-cache
+          export T575_KBUILD_HOST="$PWD/kbuild-cache"
+          python3 ci/t575-native-incremental.py work/pmaports/device/testing/linux-postmarketos-exynos9810/APKBUILD
+          sha256sum ci/t575-native-incremental.py work/pmaports/device/testing/linux-postmarketos-exynos9810/APKBUILD > pkgs/BUILD-RECIPE-SHA256
+          du -sh kbuild-cache
+          df -h /
           # The upstream builder shells out to 'podman'. Ubuntu's hosted
           # rootless podman can exit 127 when spawning a nested container;
           # use the runner's preconfigured Docker daemon through a
           # command-compatible wrapper, without editing upstream scripts.
           cat > ci-build-compat/podman <<'SH'
           #!/bin/sh
+          if [ "$1" = run ]; then
+              shift
+              exec /usr/bin/docker run --mount "type=bind,src=$T575_KBUILD_HOST,dst=/t575-kbuild" "$@"
+          fi
           exec /usr/bin/docker "$@"
           SH
           chmod +x ci-build-compat/podman
@@ -195,27 +198,29 @@ jobs:
           echo "Tracing commands executed inside the upstream package builder."
           GTA3_ROOT="$PWD/ci-root" PMAPORTS="$PWD/work/pmaports" PKGS="$PWD/pkgs" \
             DISTFILES="$PWD/distfiles" CCACHE="$PWD/ccache" JOBS=4 \
-            sh -x work/duranium-build/contrib/samsung-gtactive3/build-apks.sh $(grep -Ev '^device/testing/gnome-shell-extension-' pmos/aports/BUILD)
+            sh -x work/duranium-build/contrib/samsung-gtactive3/build-apks.sh device/testing/linux-postmarketos-exynos9810
           test -n "$(find pkgs -maxdepth 1 -name 'linux-postmarketos-exynos9810-gtactive3-*.apk' -print -quit)"
-          test -n "$(find pkgs -maxdepth 1 -name 'device-samsung-gtactive3-*.apk' -print -quit)"
-          echo 'PASS: built LTE kernel DTB and device packages'
+          echo 'PASS: built kernel and LTE DTB packages'
 
 
-      - name: Report compiler cache usage
+      - name: Normalize incremental cache ownership and report size
         if: always()
         run: |
-          if test -d ccache; then
-            sudo chown -R "$(id -u):$(id -g)" ccache
-            du -sh ccache
-            find ccache -type f | wc -l
-            sudo apt-get install -yq --no-install-recommends ccache
-            CCACHE_DIR="$PWD/ccache" ccache --show-stats || true
+          if test -d kbuild-cache; then
+            sudo chown -R "$(id -u):$(id -g)" kbuild-cache
+            du -sh kbuild-cache/* || true
+            df -h /
           fi
 
       - name: Verify APKs and record exact upstream revisions for reproducible assembly
         run: |
           set -euo pipefail
-          python3 ci/t575-phosh-preflight.py packages pkgs
+          P=pmos/aports/device/testing/linux-postmarketos-exynos9810/APKBUILD
+          V=$(sed -n 's/^pkgver=//p' "$P")
+          R=$(sed -n 's/^pkgrel=//p' "$P")
+          test -s "pkgs/linux-postmarketos-exynos9810-$V-r$R.apk"
+          test -s "pkgs/linux-postmarketos-exynos9810-gtactive3-$V-r$R.apk"
+          echo 'PASS: exact kernel and LTE DTB APK revisions present'
           (
             cd pkgs
             sha256sum -- *.apk > SHA256SUMS
@@ -227,7 +232,7 @@ jobs:
             "$(git rev-parse HEAD:pmos/aports)" > pkgs/UPSTREAM-REVISIONS
           echo "PASSED: LTE APKs preserved, hash manifest and upstream provenance recorded"
 
-      - name: Upload compiled LTE APKs for independent Phosh image retries
+      - name: Upload kernel APKs for modular updates
         uses: actions/upload-artifact@v4
         with:
           name: t575-power-development-apks-UNTESTED
@@ -236,6 +241,14 @@ jobs:
             pkgs/SHA256SUMS
             pkgs/UPSTREAM-REVISIONS
             pkgs/BUILDER-IMAGE
+            pkgs/BUILD-RECIPE-SHA256
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+      - name: Save incremental Kbuild workspace
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: kbuild-cache
+          key: t575-native-kbuild-v1-${{ steps.kernel-source.outputs.base }}-${{ hashFiles('pkgs/BUILDER-IMAGE', 'pmos/aports/device/testing/linux-postmarketos-exynos9810/config-postmarketos-exynos9810.aarch64', 'ci/t575-native-incremental.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
