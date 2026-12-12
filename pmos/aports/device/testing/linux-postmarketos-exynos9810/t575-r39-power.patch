@@ -1,0 +1,358 @@
+--- a/drivers/soc/samsung/exynos-pmu.c
++++ b/drivers/soc/samsung/exynos-pmu.c
+@@ -136,17 +136,37 @@
+ 
+ /* Immutable after probe; no DT traversal in the atomic idle path. */
+ static unsigned int exynos9810_cpu_map[8];
++/* Boot-time opt-ins: neither path may write registers in a normal boot. */
++static bool exynos9810_retention_opt_in;
++static bool exynos9810_callbacks_opt_in;
++static bool exynos9810_hotplug_enabled;
++static bool exynos9810_callbacks_ready;
+ static bool exynos9810_retention_ready;
+ static bool exynos9810_idle_ready;
+ static bool exynos9810_idle_fault;
+ static bool exynos9810_c2_enabled;
+ static unsigned long exynos9810_idle_armed;
++static unsigned long exynos9810_hotplug_armed;
++module_param_named(t575_pmu_retention, exynos9810_retention_opt_in, bool, 0444);
++module_param_named(t575_pmu_callbacks, exynos9810_callbacks_opt_in, bool, 0444);
++module_param_named(t575_callbacks_ready, exynos9810_callbacks_ready, bool, 0444);
++module_param_named(t575_hotplug, exynos9810_hotplug_enabled, bool, 0644);
+ module_param_named(t575_c2, exynos9810_c2_enabled, bool, 0644);
+ module_param_named(t575_idle_ready, exynos9810_idle_ready, bool, 0444);
+ module_param_named(t575_idle_fault, exynos9810_idle_fault, bool, 0444);
+ module_param_named(t575_retention_ready, exynos9810_retention_ready, bool, 0444);
++MODULE_PARM_DESC(t575_pmu_retention, "Opt in to experimental retention writes at probe");
++MODULE_PARM_DESC(t575_pmu_callbacks, "Opt in to experimental CPU PM callbacks at probe");
++MODULE_PARM_DESC(t575_hotplug, "Allow experimental M3 hotplug after successful opt-in setup");
+ MODULE_PARM_DESC(t575_c2, "Allow experimental Exynos9810 runtime C2");
+ 
++/* Called under cpupm_lock or at probe, before experimental use. */
++static void exynos9810_latch_idle_fault(void)
++{
++	exynos9810_idle_fault = true;
++	exynos9810_idle_ready = false;
++}
++
+ static int exynos9810_init_cpu_map(void)
+ {
+ 	unsigned long seen = 0;
+@@ -219,8 +239,8 @@
+  * and a core that powered down in C2 was not woken again. Program the CPU/NONCPU
+  * subset of that sequence (the DPU/ISP/etc. domain options are left out, as is
+  * the CMU-space CPUCL HCHGEN/SHORTSTOP setup which is not in PMU address space).
+- * These bits only take effect while a core is actually in a PMU power-down
+- * sequence, so they are inert until C2 (or cluster power-down) is used.
++ * The vendor sequence includes other prerequisites. Readback is not proof
++ * of functional safety; keep this subset disabled unless explicitly selected.
+  *
+  * {offset, mask, value}; value is already shifted into mask.
+  */
+@@ -247,40 +267,53 @@
+ 
+ static void exynos9810_pmu_init(void)
+ {
+-	unsigned int value;
+-	int i, ret, failures = 0;
++	unsigned int saved[ARRAY_SIZE(exynos9810_cpu_pd_options)], value;
++	int i, ret, attempted = 0;
+ 
+-	if (!pmu_context || !pmu_context->pmureg)
+-		return;
++	/* Snapshot every field before making the first experimental write. */
++	for (i = 0; i < ARRAY_SIZE(exynos9810_cpu_pd_options); i++) {
++		ret = regmap_read(pmu_context->pmureg,
++				  exynos9810_cpu_pd_options[i].offset, &saved[i]);
++		if (ret)
++			goto fail;
++	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(exynos9810_cpu_pd_options); i++) {
++		attempted = i + 1;
+ 		ret = regmap_update_bits(pmu_context->pmureg,
+-				   exynos9810_cpu_pd_options[i].offset,
+-				   exynos9810_cpu_pd_options[i].mask,
+-				   exynos9810_cpu_pd_options[i].val);
+-		if (ret) {
+-			pr_err("T575 PMU: retention update %#x failed: %d\n",
+-			       exynos9810_cpu_pd_options[i].offset, ret);
+-			failures++;
+-			continue;
+-		}
++					 exynos9810_cpu_pd_options[i].offset,
++					 exynos9810_cpu_pd_options[i].mask,
++					 exynos9810_cpu_pd_options[i].val);
++		if (ret)
++			goto fail;
+ 		ret = regmap_read(pmu_context->pmureg,
+ 				  exynos9810_cpu_pd_options[i].offset, &value);
+-		if (ret) {
+-			pr_err("T575 PMU: retention read %#x failed: %d\n",
+-			       exynos9810_cpu_pd_options[i].offset, ret);
+-			failures++;
+-			continue;
+-		}
++		if (ret)
++			goto fail;
+ 		if ((value & exynos9810_cpu_pd_options[i].mask) !=
+ 		    exynos9810_cpu_pd_options[i].val) {
+-			pr_err("T575 PMU: retention mismatch %#x: read %#x\n",
+-			       exynos9810_cpu_pd_options[i].offset, value);
+-			failures++;
++			ret = -EIO;
++			goto fail;
+ 		}
+ 	}
+-	exynos9810_retention_ready = !failures;
+-	pr_info("T575 PMU: retention validation: %d failures\n", failures);
++	exynos9810_retention_ready = true;
++	pr_info("T575 PMU: retention register readback passed (experimental)\n");
++	return;
++
++fail:
++	pr_err("T575 PMU: retention failed at %#x: %d; restoring fields\n",
++	       exynos9810_cpu_pd_options[i].offset, ret);
++	exynos9810_latch_idle_fault();
++	while (attempted > 0) {
++		i = --attempted;
++		ret = regmap_update_bits(pmu_context->pmureg,
++					 exynos9810_cpu_pd_options[i].offset,
++					 exynos9810_cpu_pd_options[i].mask,
++					 saved[i] & exynos9810_cpu_pd_options[i].mask);
++		if (ret)
++			pr_err("T575 PMU: retention rollback failed at %#x: %d\n",
++			       exynos9810_cpu_pd_options[i].offset, ret);
++	}
+ }
+ 
+ 
+@@ -534,7 +567,7 @@
+ 
+ 	raw_spin_lock(&pmu_context->cpupm_lock);
+ 
+-	if (pmu_context->sys_inreboot) {
++	if (pmu_context->sys_inreboot && !exynos) {
+ 		raw_spin_unlock(&pmu_context->cpupm_lock);
+ 		return NOTIFY_OK;
+ 	}
+@@ -546,7 +579,7 @@
+ 	}
+ 	ret = __gs101_cpu_pmu_online(cpu);
+ 	if (ret && exynos)
+-		exynos9810_idle_fault = true;
++		exynos9810_latch_idle_fault();
+ 	raw_spin_unlock(&pmu_context->cpupm_lock);
+ 	if (ret)
+ 		pr_err_ratelimited("PMU: CPU%d idle restore failed: %d\n", cpu, ret);
+@@ -559,13 +592,27 @@
+ {
+ 	unsigned long flags;
+ 	int ret;
++	bool exynos = pmu_context->pmu_data->cpupm_intr_bit ==
++		      exynos9810_cpupm_intr_bit;
+ 
+ 	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
+ 
++	/* Do not replay an online transition that we did not prepare. */
++	if (exynos && !test_bit(cpu, &exynos9810_hotplug_armed)) {
++		raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
++		return 0;
++	}
+ 	ret = __gs101_cpu_pmu_online(cpu);
+-	if (ret && pmu_context->pmu_data->cpupm_intr_bit ==
+-	    exynos9810_cpupm_intr_bit)
+-		exynos9810_idle_fault = true;
++	if (exynos) {
++		if (ret)
++			exynos9810_latch_idle_fault();
++		else
++			clear_bit(cpu, &exynos9810_hotplug_armed);
++		raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
++		if (ret)
++			pr_err_ratelimited("PMU: CPU%u hotplug restore failed: %d\n", cpu, ret);
++		return ret;
++	}
+ 	/*
+ 	 * Mark this CPU as having finished the hotplug.
+ 	 * This means this CPU can now enter C2 idle state.
+@@ -674,7 +721,7 @@
+ 		int restore = __gs101_cpu_pmu_online(cpu);
+ 
+ 		if (exynos)
+-			exynos9810_idle_fault = true;
++			exynos9810_latch_idle_fault();
+ 		pr_err_ratelimited("PMU: CPU%d idle prepare failed: %d, restore: %d\n",
+ 				   cpu, ret, restore);
+ 	} else if (exynos) {
+@@ -690,8 +737,16 @@
+ static int gs101_cpuhp_pmu_offline(unsigned int cpu)
+ {
+ 	unsigned long flags;
++	bool exynos = pmu_context->pmu_data->cpupm_intr_bit ==
++		      exynos9810_cpupm_intr_bit;
+ 
+ 	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
++	if (exynos && (!READ_ONCE(exynos9810_hotplug_enabled) ||
++	    !exynos9810_callbacks_ready || !exynos9810_retention_ready ||
++	    exynos9810_idle_fault || !cpupm_late_offline(cpu))) {
++		raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
++		return -EBUSY;
++	}
+ 	/*
+ 	 * Mark this CPU as entering hotplug. So as not to confuse
+ 	 * ACPM the CPU entering hotplug should not enter C2 idle state.
+@@ -711,13 +766,27 @@
+  */
+ static int gs101_cpuhp_pmu_dying(unsigned int cpu)
+ {
++	int ret;
++
+ 	if (!cpupm_late_offline(cpu))
+ 		return 0;
+ 
+ 	raw_spin_lock(&pmu_context->cpupm_lock);
+-	__gs101_cpu_pmu_offline(cpu);
++	if (pmu_context->pmu_data->cpupm_intr_bit == exynos9810_cpupm_intr_bit &&
++	    !test_bit(cpu, pmu_context->in_cpuhp)) {
++		raw_spin_unlock(&pmu_context->cpupm_lock);
++		return 0;
++	}
++	if (pmu_context->pmu_data->cpupm_intr_bit == exynos9810_cpupm_intr_bit)
++		set_bit(cpu, &exynos9810_hotplug_armed);
++	ret = __gs101_cpu_pmu_offline(cpu);
++	if (ret && pmu_context->pmu_data->cpupm_intr_bit == exynos9810_cpupm_intr_bit)
++		exynos9810_latch_idle_fault();
+ 	raw_spin_unlock(&pmu_context->cpupm_lock);
++	if (ret)
++		pr_err_ratelimited("PMU: CPU%u late hotplug prepare failed: %d\n", cpu, ret);
+ 
++	/* The dying state cannot be cancelled by returning an error. */
+ 	return 0;
+ }
+ 
+@@ -767,6 +836,66 @@
+ 	.notifier_call = exynos_cpupm_reboot_notifier,
+ };
+ 
++/* Complete a real online or rolled-back offline transition without MMIO. */
++static int t575_cpuhp_online_complete(unsigned int cpu)
++{
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
++	if (test_bit(cpu, &exynos9810_hotplug_armed))
++		exynos9810_latch_idle_fault();
++	else
++		clear_bit(cpu, pmu_context->in_cpuhp);
++	raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
++	return 0;
++}
++
++/* All three registrations are needed; none may replay existing CPUs. */
++static int setup_t575_cpupm_callbacks(struct device *dev)
++{
++	int prepare, offline, ret;
++	unsigned long flags;
++
++	prepare = cpuhp_setup_state_nocalls(CPUHP_BP_PREPARE_DYN,
++					   "soc/exynos-pmu:prepare",
++					   gs101_cpuhp_pmu_online, NULL);
++	if (prepare < 0)
++		return prepare;
++	offline = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
++					   "soc/exynos-pmu:online",
++					   t575_cpuhp_online_complete,
++					   gs101_cpuhp_pmu_offline);
++	if (offline < 0) {
++		ret = offline;
++		goto remove_prepare;
++	}
++	ret = cpuhp_setup_state_nocalls(CPUHP_AP_EXYNOS_PMU_DYING,
++				       "soc/exynos-pmu:dying",
++				       NULL, gs101_cpuhp_pmu_dying);
++	if (ret < 0)
++		goto remove_offline;
++	ret = register_reboot_notifier(&exynos_cpupm_reboot_nb);
++	if (ret)
++		goto remove_dying;
++
++	/* The probe has already installed the CPU PM veto notifier. */
++	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
++	exynos9810_callbacks_ready = true;
++	exynos9810_idle_ready = exynos9810_retention_ready &&
++			       !exynos9810_idle_fault;
++	raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
++	dev_info(dev, "T575 PMU: callbacks registered without boot CPU writes\n");
++	return 0;
++
++remove_dying:
++	cpuhp_remove_state_nocalls(CPUHP_AP_EXYNOS_PMU_DYING);
++remove_offline:
++	cpuhp_remove_state_nocalls(offline);
++remove_prepare:
++	cpuhp_remove_state_nocalls(prepare);
++	return ret;
++}
++
+ static int setup_cpuhp_and_cpuidle(struct device *dev)
+ {
+ 	struct device_node *intr_gen_node __free(device_node) =
+@@ -785,7 +914,7 @@
+ 		 */
+ 		dev_warn(dev, "pmu-intr-gen syscon unavailable\n");
+ 		if (pmu_context->pmu_data->cpupm_intr_bit == exynos9810_cpupm_intr_bit)
+-			return cpu_pm_register_notifier(&gs101_cpu_pm_notifier);
++			return -ENODEV;
+ 		return 0;
+ 	}
+ 
+@@ -820,7 +949,10 @@
+ 	if (!pmu_context->in_cpuhp)
+ 		return -ENOMEM;
+ 
+-	/* set PMU to power on */
++	if (pmu_context->pmu_data->cpupm_intr_bit == exynos9810_cpupm_intr_bit)
++		return setup_t575_cpupm_callbacks(dev);
++
++	/* set PMU to power on (GS101 only) */
+ 	for_each_online_cpu(cpu)
+ 		gs101_cpuhp_pmu_online(cpu);
+ 
+@@ -926,13 +1058,34 @@
+ 	pmu_context->sys_insuspend = false;
+ 
+ 	if (pmu_context->pmu_data == &exynos9810_pmu_data) {
++		/* Block CPU_PM_ENTER even when no experimental MMIO is set up. */
++		ret = cpu_pm_register_notifier(&gs101_cpu_pm_notifier);
++		if (ret) {
++			dev_err(dev, "T575 PMU: CPU PM veto registration failed: %d\n", ret);
++			exynos9810_latch_idle_fault();
++			goto skip_cpupm;
++		}
+ 		ret = exynos9810_init_cpu_map();
+ 		if (ret) {
+ 			dev_err(dev, "T575 PMU: invalid CPU affinity map; disabling ACPM CPU callbacks\n");
+-			cpu_pm_register_notifier(&gs101_cpu_pm_notifier);
++			exynos9810_latch_idle_fault();
+ 			goto skip_cpupm;
+ 		}
+-		exynos9810_pmu_init();
++		if (exynos9810_retention_opt_in)
++			exynos9810_pmu_init();
++		else
++			dev_info(dev, "T575 PMU: experimental retention writes disabled\n");
++
++		if (exynos9810_callbacks_opt_in && !exynos9810_idle_fault) {
++			ret = setup_cpuhp_and_cpuidle(dev);
++			if (ret) {
++				exynos9810_latch_idle_fault();
++				dev_err(dev, "T575 PMU: callback setup failed: %d\n", ret);
++			}
++		} else {
++			dev_info(dev, "T575 PMU: experimental hotplug callbacks disabled\n");
++		}
++		goto skip_cpupm;
+ 	}
+ 
+ 	if (pmu_context->pmu_data && pmu_context->pmu_data->pmu_cpuhp) {
