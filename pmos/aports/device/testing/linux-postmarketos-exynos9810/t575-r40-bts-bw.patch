@@ -1,0 +1,839 @@
+diff --git a/drivers/gpu/drm/exynos9810/exynos9810_dpu.c b/drivers/gpu/drm/exynos9810/exynos9810_dpu.c
+index 61581255a..3d755550b 100644
+--- a/drivers/gpu/drm/exynos9810/exynos9810_dpu.c
++++ b/drivers/gpu/drm/exynos9810/exynos9810_dpu.c
+@@ -65,6 +65,7 @@
+ #include <drm/drm_simple_kms_helper.h>
+ #include <drm/drm_vblank.h>
+ 
++#include <soc/samsung/exynos9810-bw.h>
+ #include <soc/samsung/exynos9810-panel-gamma.h>
+ 
+ /* DECON */
+@@ -485,12 +486,43 @@ static void e9810_update(struct drm_simple_display_pipe *pipe,
+ 	e9810_send_event(&pipe->crtc, dpu->irq_ok);
+ }
+ 
++static void e9810_vote_display_bw(struct e9810_dpu *dpu, bool prepare)
++{
++	struct exynos9810_bw_layer layer = {
++		.src_w = dpu->width,
++		.src_h = dpu->height,
++		.dst_x1 = 0,
++		.dst_y1 = 0,
++		.dst_x2 = dpu->width,
++		.dst_y2 = dpu->height,
++		.bpp = EXYNOS9810_T575_PANEL_BPP,
++		.used = true,
++	};
++	u32 vclk = exynos9810_bw_calc_vclk_khz(dpu->width, dpu->height,
++					       dpu->refresh);
++	u32 bw = exynos9810_bw_calc_layer_kbps(&layer, dpu->width, vclk);
++	struct exynos9810_bw_vote vote = {
++		.peak_kbps = bw,
++		.read_kbps = bw,
++		.min_mif_khz = EXYNOS9810_BW_SAFE_DISP_MIF_KHZ,
++		.min_int_khz = EXYNOS9810_BW_SAFE_DISP_INT_KHZ,
++		.active = true,
++	};
++
++	if (prepare)
++		exynos9810_bw_vote_prepare(EXYNOS9810_BW_DECON0, &vote);
++	else
++		exynos9810_bw_vote_commit(EXYNOS9810_BW_DECON0, &vote);
++}
++
+ static void e9810_enable(struct drm_simple_display_pipe *pipe,
+ 			 struct drm_crtc_state *cstate,
+ 			 struct drm_plane_state *pstate)
+ {
+ 	struct e9810_dpu *dpu = to_dpu(pipe->crtc.dev);
+ 
++	/* Raise memory bandwidth constraint before unblanking scanout. */
++	e9810_vote_display_bw(dpu, true);
+ 	e9810_set_gamma(dpu, cstate->gamma_lut);
+ 	/* the first frame after a DECON restart shows the new buffer */
+ 	if (pstate->fb)
+@@ -512,6 +544,7 @@ static void e9810_enable(struct drm_simple_display_pipe *pipe,
+ 				 "no frames from DECON, vblank from a timer until the next blank\n");
+ 		drm_crtc_vblank_on(&pipe->crtc);
+ 	}
++	e9810_vote_display_bw(dpu, false);
+ 	e9810_send_event(&pipe->crtc, dpu->irq_ok);
+ }
+ 
+@@ -532,6 +565,8 @@ static void e9810_disable(struct drm_simple_display_pipe *pipe)
+ 		e9810_flip(dpu, dpu->boot_addr);
+ 	if (dpu->irq_ok)
+ 		drm_crtc_vblank_off(&pipe->crtc);
++	/* Release display bandwidth constraint only after scanout stops. */
++	exynos9810_bw_vote_release(EXYNOS9810_BW_DECON0);
+ }
+ 
+ /* vblank_timer only changes while vblank is off (see e9810_enable()) */
+diff --git a/drivers/gpu/drm/panfrost/panfrost_devfreq.c b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+index 5a621526e..8c278284b 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.c
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+@@ -5,7 +5,9 @@
+ #include <linux/devfreq.h>
+ #include <linux/devfreq_cooling.h>
+ #include <linux/nvmem-consumer.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <soc/samsung/exynos9810-bw.h>
+ #include <linux/pm_opp.h>
+ 
+ #include <drm/drm_print.h>
+@@ -41,9 +43,27 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
+ 		return PTR_ERR(opp);
+ 	dev_pm_opp_put(opp);
+ 
+-	err = dev_pm_opp_set_rate(dev, *freq);
+-	if (!err)
+-		pfdev->pfdevfreq.current_frequency = *freq;
++	if (of_device_is_compatible(dev->of_node, "samsung,exynos9810-mali")) {
++		/* Conservative bandwidth hint proportional to GPU clock (MHz * 8 MB/s). */
++		u32 bw_kbps = (u32)((*freq / 1000000UL) * 8000UL);
++		struct exynos9810_bw_vote vote = {
++			.peak_kbps = bw_kbps,
++			.read_kbps = bw_kbps / 2,
++			.write_kbps = bw_kbps / 2,
++			.active = true,
++		};
++
++		exynos9810_bw_vote_prepare(EXYNOS9810_BW_GPU, &vote);
++		err = dev_pm_opp_set_rate(dev, *freq);
++		if (!err) {
++			pfdev->pfdevfreq.current_frequency = *freq;
++			exynos9810_bw_vote_commit(EXYNOS9810_BW_GPU, &vote);
++		}
++	} else {
++		err = dev_pm_opp_set_rate(dev, *freq);
++		if (!err)
++			pfdev->pfdevfreq.current_frequency = *freq;
++	}
+ 
+ 	return err;
+ }
+@@ -255,6 +275,9 @@ void panfrost_devfreq_suspend(struct panfrost_device *pfdev)
+ 		return;
+ 
+ 	devfreq_suspend_device(pfdevfreq->devfreq);
++	if (of_device_is_compatible(pfdev->base.dev->of_node,
++				    "samsung,exynos9810-mali"))
++		exynos9810_bw_vote_release(EXYNOS9810_BW_GPU);
+ }
+ 
+ void panfrost_devfreq_record_busy(struct panfrost_devfreq *pfdevfreq)
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 2646d49de..84852ac12 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -7,6 +7,14 @@ menuconfig SOC_SAMSUNG
+ 
+ if SOC_SAMSUNG
+ 
++config EXYNOS9810_BW_PROTECT
++	bool "Exynos 9810 bandwidth protection and BTS aggregator"
++	depends on ARCH_EXYNOS || COMPILE_TEST
++	help
++	  Enables display/GPU/peripheral memory bandwidth aggregation using
++	  Exynos 9810 BTS formulas. Direct TREX QoS register programming
++	  remains disabled by default until hardware validation.
++
+ config EXYNOS9810_CPUCL1
+ 	bool "Exynos9810 big (Mongoose) cluster bring-up helper"
+ 	depends on ARCH_EXYNOS && ARM64 && SMP && HOTPLUG_CPU
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index 00cd0d6bc..60acb689f 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -8,6 +8,7 @@ obj-$(CONFIG_EXYNOS_USI)	+= exynos-usi.o
+ 
+ obj-$(CONFIG_EXYNOS_PMU)	+= exynos_pmu.o
+ exynos_pmu-y			+= exynos-pmu.o gs101-pmu.o
++obj-$(CONFIG_EXYNOS9810_BW_PROTECT)	+= exynos9810-bw.o
+ obj-$(CONFIG_EXYNOS9810_CPUCL1)	+= exynos9810-cpucl1.o
+ 
+ obj-$(CONFIG_EXYNOS_PMU_ARM_DRIVERS)	+= exynos3250-pmu.o exynos4-pmu.o \
+diff --git a/drivers/soc/samsung/exynos9810-bw.c b/drivers/soc/samsung/exynos9810-bw.c
+new file mode 100644
+index 000000000..bda9b6681
+--- /dev/null
++++ b/drivers/soc/samsung/exynos9810-bw.c
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Exynos 9810 memory bandwidth aggregator and BTS protection layer.
++ *
++ * Implements raise-before / release-after bandwidth voting for display, GPU,
++ * camera, audio, storage and modem clients, aggregated using Samsung's
++ * bts-exynos9810.c formulas. Direct TREX/SCI/SMC MMIO programming is disabled
++ * by default until validated on physical SM-T575 hardware.
++ */
++
++#include <linux/debugfs.h>
++#include <linux/export.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/seq_file.h>
++
++#include <soc/samsung/exynos9810-bw.h>
++
++static bool enable_trex_qos;
++module_param(enable_trex_qos, bool, 0444);
++MODULE_PARM_DESC(enable_trex_qos,
++		 "Enable experimental TREX QoS register programming (default: false)");
++
++static unsigned int mif_util = EXYNOS9810_BTS_DEFAULT_MIF_UTIL;
++module_param(mif_util, uint, 0644);
++MODULE_PARM_DESC(mif_util, "MIF bandwidth utilization target percent (default: 65)");
++
++static unsigned int int_util = EXYNOS9810_BTS_DEFAULT_INT_UTIL;
++module_param(int_util, uint, 0644);
++MODULE_PARM_DESC(int_util, "INT bandwidth utilization target percent (default: 70)");
++
++static const char *const bw_client_names[EXYNOS9810_BW_CLIENT_MAX] = {
++	[EXYNOS9810_BW_DECON0]   = "decon0",
++	[EXYNOS9810_BW_GPU]      = "gpu",
++	[EXYNOS9810_BW_CAMERA]   = "camera",
++	[EXYNOS9810_BW_AUDIO]    = "audio",
++	[EXYNOS9810_BW_STORAGE]  = "storage",
++	[EXYNOS9810_BW_MODEM]    = "modem",
++	[EXYNOS9810_BW_EXTERNAL] = "external",
++};
++
++static DEFINE_MUTEX(bw_lock);
++static struct exynos9810_bw_vote bw_votes[EXYNOS9810_BW_CLIENT_MAX];
++static struct exynos9810_bw_result bw_agg;
++static const struct exynos9810_bw_backend *bw_backend;
++static struct dentry *bw_debugfs_dir;
++
++static int bw_recalc_and_notify_locked(void)
++{
++	struct exynos9810_bw_result next;
++	int ret = 0;
++
++	exynos9810_bw_aggregate(bw_votes, EXYNOS9810_BW_CLIENT_MAX,
++				mif_util, int_util, &next);
++
++	if (next.total_peak_kbps == bw_agg.total_peak_kbps &&
++	    next.total_read_kbps == bw_agg.total_read_kbps &&
++	    next.total_write_kbps == bw_agg.total_write_kbps &&
++	    next.min_mif_khz == bw_agg.min_mif_khz &&
++	    next.min_int_khz == bw_agg.min_int_khz)
++		return 0;
++
++	if (bw_backend && bw_backend->apply_constraints) {
++		ret = bw_backend->apply_constraints(bw_backend->priv, &next);
++		if (ret) {
++			pr_err_ratelimited("exynos9810-bw: backend %s rejected constraint (mif=%u int=%u): %d\n",
++					   bw_backend->name ?: "unnamed",
++					   next.min_mif_khz, next.min_int_khz,
++					   ret);
++			return ret;
++		}
++	}
++
++	bw_agg = next;
++	return 0;
++}
++
++int exynos9810_bw_register_backend(const struct exynos9810_bw_backend *backend)
++{
++	int ret = 0;
++
++	if (!backend || !backend->apply_constraints)
++		return -EINVAL;
++
++	mutex_lock(&bw_lock);
++	if (bw_backend && bw_backend != backend) {
++		mutex_unlock(&bw_lock);
++		return -EBUSY;
++	}
++	bw_backend = backend;
++	/* Replay active votes (e.g. display scanout) onto the newly attached backend. */
++	ret = bw_backend->apply_constraints(bw_backend->priv, &bw_agg);
++	mutex_unlock(&bw_lock);
++
++	pr_info("exynos9810-bw: registered backend '%s' (ret=%d)\n",
++		backend->name ?: "unnamed", ret);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(exynos9810_bw_register_backend);
++
++void exynos9810_bw_unregister_backend(const struct exynos9810_bw_backend *backend)
++{
++	mutex_lock(&bw_lock);
++	if (bw_backend == backend)
++		bw_backend = NULL;
++	mutex_unlock(&bw_lock);
++}
++EXPORT_SYMBOL_GPL(exynos9810_bw_unregister_backend);
++
++/*
++ * Prepare phase (call BEFORE display/IP hardware configuration changes):
++ * applies only upward increases so bandwidth is raised before demand arrives.
++ */
++int exynos9810_bw_vote_prepare(enum exynos9810_bw_client client,
++			       const struct exynos9810_bw_vote *vote)
++{
++	int ret = 0;
++
++	if (client >= EXYNOS9810_BW_CLIENT_MAX || !vote)
++		return -EINVAL;
++
++	mutex_lock(&bw_lock);
++	if (exynos9810_bw_is_raise(&bw_votes[client], vote)) {
++		struct exynos9810_bw_vote prev = bw_votes[client];
++
++		bw_votes[client] = *vote;
++		ret = bw_recalc_and_notify_locked();
++		if (ret)
++			bw_votes[client] = prev;
++	}
++	mutex_unlock(&bw_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(exynos9810_bw_vote_prepare);
++
++/*
++ * Commit phase (call AFTER display/IP hardware configuration completes):
++ * applies any remaining change, including downward releases.
++ */
++int exynos9810_bw_vote_commit(enum exynos9810_bw_client client,
++			      const struct exynos9810_bw_vote *vote)
++{
++	struct exynos9810_bw_vote prev;
++	int ret;
++
++	if (client >= EXYNOS9810_BW_CLIENT_MAX || !vote)
++		return -EINVAL;
++
++	mutex_lock(&bw_lock);
++	prev = bw_votes[client];
++	bw_votes[client] = *vote;
++	ret = bw_recalc_and_notify_locked();
++	if (ret)
++		bw_votes[client] = prev;
++	mutex_unlock(&bw_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(exynos9810_bw_vote_commit);
++
++int exynos9810_bw_vote_release(enum exynos9810_bw_client client)
++{
++	static const struct exynos9810_bw_vote zero_vote = { .active = false };
++
++	return exynos9810_bw_vote_commit(client, &zero_vote);
++}
++EXPORT_SYMBOL_GPL(exynos9810_bw_vote_release);
++
++void exynos9810_bw_get_aggregate(struct exynos9810_bw_result *out)
++{
++	if (!out)
++		return;
++
++	mutex_lock(&bw_lock);
++	*out = bw_agg;
++	mutex_unlock(&bw_lock);
++}
++EXPORT_SYMBOL_GPL(exynos9810_bw_get_aggregate);
++
++static int exynos9810_bw_debug_show(struct seq_file *s, void *data)
++{
++	unsigned int i;
++
++	mutex_lock(&bw_lock);
++	seq_printf(s, "backend: %s\n", bw_backend ? (bw_backend->name ?: "unnamed") : "none");
++	seq_printf(s, "trex_qos: %s (opt-in only)\n", enable_trex_qos ? "enabled" : "disabled");
++	seq_printf(s, "util_pct: mif=%u int=%u\n", mif_util, int_util);
++	seq_printf(s, "aggregate: peak=%u KB/s read=%u KB/s write=%u KB/s min_mif=%u kHz min_int=%u kHz\n",
++		   bw_agg.total_peak_kbps, bw_agg.total_read_kbps,
++		   bw_agg.total_write_kbps, bw_agg.min_mif_khz,
++		   bw_agg.min_int_khz);
++	for (i = 0; i < EXYNOS9810_BW_CLIENT_MAX; i++) {
++		const struct exynos9810_bw_vote *v = &bw_votes[i];
++
++		seq_printf(s, "  %-8s: active=%d peak=%u read=%u write=%u min_mif=%u min_int=%u\n",
++			   bw_client_names[i], v->active, v->peak_kbps,
++			   v->read_kbps, v->write_kbps,
++			   v->min_mif_khz, v->min_int_khz);
++	}
++	mutex_unlock(&bw_lock);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(exynos9810_bw_debug);
++
++static int __init exynos9810_bw_init(void)
++{
++	bw_debugfs_dir = debugfs_create_dir("exynos9810-bw", NULL);
++	if (!IS_ERR_OR_NULL(bw_debugfs_dir))
++		debugfs_create_file("status", 0444, bw_debugfs_dir, NULL,
++				    &exynos9810_bw_debug_fops);
++
++	pr_info("exynos9810-bw: initialized (trex_qos=%d, mif_util=%u%%, int_util=%u%%)\n",
++		enable_trex_qos, mif_util, int_util);
++	return 0;
++}
++
++static void __exit exynos9810_bw_exit(void)
++{
++	debugfs_remove_recursive(bw_debugfs_dir);
++}
++
++subsys_initcall(exynos9810_bw_init);
++module_exit(exynos9810_bw_exit);
++
++MODULE_DESCRIPTION("Exynos 9810 memory bandwidth aggregator and BTS protection");
++MODULE_LICENSE("GPL");
+diff --git a/include/soc/samsung/exynos9810-bw.h b/include/soc/samsung/exynos9810-bw.h
+new file mode 100644
+index 000000000..109714ac6
+--- /dev/null
++++ b/include/soc/samsung/exynos9810-bw.h
+@@ -0,0 +1,439 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Exynos 9810 bandwidth protection and BTS/TREX aggregation definitions.
++ *
++ * Provenance (LineageOS/android_kernel_samsung_exynos9810, lineage-20):
++ *   - drivers/bts/bts-exynos9810.c
++ *   - drivers/bts/cal_bts9810.c
++ *   - drivers/bts/cal_bts9810.h
++ *   - drivers/video/fbdev/exynos/dpu_9810/bts.c
++ *   - include/soc/samsung/bts.h
++ *
++ * Designed for the SM-T575 (Galaxy Tab Active3 LTE) native 1200x1920@60 DSI
++ * panel; 4K DisplayPort overrides from phone/dock configurations are excluded.
++ */
++#ifndef __SOC_SAMSUNG_EXYNOS9810_BW_H__
++#define __SOC_SAMSUNG_EXYNOS9810_BW_H__
++
++#ifdef __KERNEL__
++#include <linux/limits.h>
++#include <linux/math64.h>
++#include <linux/types.h>
++#else
++#include <stdbool.h>
++#include <stdint.h>
++typedef uint32_t u32;
++typedef uint64_t u64;
++#ifndef U32_MAX
++#define U32_MAX UINT32_MAX
++#endif
++static inline u64 exynos9810_bw_div64(u64 n, u64 d)
++{
++	return d ? (n / d) : 0;
++}
++#endif
++
++/* Proven from include/soc/samsung/bts.h and drivers/bts/bts-exynos9810.c */
++#define EXYNOS9810_BTS_BUS_WIDTH_BYTES	16U
++#define EXYNOS9810_BTS_NUM_CHANNELS	4U
++#define EXYNOS9810_BTS_DEFAULT_MIF_UTIL	65U
++#define EXYNOS9810_BTS_DEFAULT_INT_UTIL	70U
++#define EXYNOS9810_BTS_DISP_BUS_UTIL	75U
++
++/*
++ * Native SM-T575 display defaults (exynos9810-gtactive3-common.dtsi).
++ * Refresh margin 63/60 and 1.1x vclk factor match Samsung dpu_9810/bts.c.
++ */
++#define EXYNOS9810_T575_PANEL_W		1200U
++#define EXYNOS9810_T575_PANEL_H		1920U
++#define EXYNOS9810_T575_PANEL_FPS	60U
++#define EXYNOS9810_T575_PANEL_BPP	32U
++
++/*
++ * Conservative factory-ECT-derived minimum floor (kHz) while display scanout
++ * is active, preventing underruns during aggressive MIF/INT downscaling.
++ * These are recovered factory ECT minimums, NOT live-validated silicon OPPs.
++ */
++#define EXYNOS9810_BW_SAFE_DISP_MIF_KHZ	421000U
++#define EXYNOS9810_BW_SAFE_DISP_INT_KHZ	107000U
++
++/*
++ * Proven Exynos 9810 TREX / SCI / SMC physical addresses (cal_bts9810.h).
++ * Kept for documented reference and opt-in hardware validation only;
++ * no MMIO writes happen unless enable_trex_qos is explicitly enabled.
++ */
++#define EXYNOS9810_PA_BTS_DPU0		0x1b000000U
++#define EXYNOS9810_PA_BTS_DPU1		0x1b010000U
++#define EXYNOS9810_PA_BTS_DPU2		0x1b020000U
++#define EXYNOS9810_PA_BTS_FSYS0		0x1b130000U
++#define EXYNOS9810_PA_BTS_FSYS1		0x1b140000U
++#define EXYNOS9810_PA_BTS_AUD		0x1b120000U
++#define EXYNOS9810_PA_BTS_G3D0		0x1a840000U
++#define EXYNOS9810_PA_BTS_G3D1		0x1a850000U
++#define EXYNOS9810_PA_BTS_G3D2		0x1a860000U
++#define EXYNOS9810_PA_BTS_G3D3		0x1a870000U
++#define EXYNOS9810_PA_BTS_CP		0x1a880000U
++#define EXYNOS9810_PA_TREX_SCI		0x1a000000U
++#define EXYNOS9810_PA_TREX_SCI_IRPS0	0x1a894000U
++#define EXYNOS9810_PA_TREX_SCI_IRPS1	0x1a8a4000U
++#define EXYNOS9810_PA_TREX_SMC0		0x1b830000U
++#define EXYNOS9810_PA_TREX_SMC1		0x1b930000U
++#define EXYNOS9810_PA_TREX_SMC2		0x1ba30000U
++#define EXYNOS9810_PA_TREX_SMC3		0x1bb30000U
++#define EXYNOS9810_PA_TREX_SN_BUSC_M0	0x1b1b2000U
++#define EXYNOS9810_PA_TREX_SN_BUSC_M1	0x1b1c2000U
++#define EXYNOS9810_PA_TREX_SN_BUSC_M2	0x1b1d2000U
++#define EXYNOS9810_PA_TREX_SN_BUSC_M3	0x1b1e2000U
++
++/* Proven TREX V3.0 register offsets (cal_bts9810.c) */
++#define EXYNOS9810_TREX_CON			0x000U
++#define EXYNOS9810_TREX_TIMEOUT			0x010U
++#define EXYNOS9810_TREX_RCON			0x020U
++#define EXYNOS9810_TREX_RBLOCK_UPPER		0x024U
++#define EXYNOS9810_TREX_RBLOCK_UPPER_FULL	0x02cU
++#define EXYNOS9810_TREX_RBLOCK_UPPER_BUSY	0x030U
++#define EXYNOS9810_TREX_RBLOCK_UPPER_MAX	0x034U
++#define EXYNOS9810_TREX_WCON			0x040U
++#define EXYNOS9810_TREX_WBLOCK_UPPER		0x044U
++#define EXYNOS9810_TREX_WBLOCK_UPPER_FULL	0x04cU
++#define EXYNOS9810_TREX_WBLOCK_UPPER_BUSY	0x050U
++#define EXYNOS9810_TREX_WBLOCK_UPPER_MAX	0x054U
++#define EXYNOS9810_TREX_QMAX_THRESHOLD_R	0x050U
++#define EXYNOS9810_TREX_QMAX_THRESHOLD_W	0x054U
++#define EXYNOS9810_SCI_CCMTOKENRELEASECTL	0x104U
++#define EXYNOS9810_SCI_CRPCONTROL00		0x188U
++#define EXYNOS9810_SCI_CRPCONTROL01		0x1b0U
++#define EXYNOS9810_SCI_CRPCONTROL02		0x1d8U
++#define EXYNOS9810_SMC_SCHEDCTL_BUNDLE_CTRL4	0x258U
++#define EXYNOS9810_BTS_MAX_MO			0xffffU
++
++enum exynos9810_bw_client {
++	EXYNOS9810_BW_DECON0 = 0,
++	EXYNOS9810_BW_GPU,
++	EXYNOS9810_BW_CAMERA,
++	EXYNOS9810_BW_AUDIO,
++	EXYNOS9810_BW_STORAGE,
++	EXYNOS9810_BW_MODEM,
++	EXYNOS9810_BW_EXTERNAL,
++	EXYNOS9810_BW_CLIENT_MAX,
++};
++
++struct exynos9810_bw_vote {
++	u32 peak_kbps;
++	u32 read_kbps;
++	u32 write_kbps;
++	u32 min_mif_khz;
++	u32 min_int_khz;
++	bool active;
++};
++
++struct exynos9810_bw_layer {
++	u32 src_w;
++	u32 src_h;
++	u32 dst_x1;
++	u32 dst_y1;
++	u32 dst_x2;
++	u32 dst_y2;
++	u32 bpp;
++	bool rotation;
++	bool used;
++};
++
++struct exynos9810_bw_result {
++	u32 total_peak_kbps;
++	u32 total_read_kbps;
++	u32 total_write_kbps;
++	u32 min_mif_khz;
++	u32 min_int_khz;
++};
++
++/*
++ * Backend callback registered by the memory devfreq / ACPM driver.
++ * Called outside spinlocks (under mutex) whenever aggregated constraints change.
++ */
++struct exynos9810_bw_backend {
++	const char *name;
++	void *priv;
++	int (*apply_constraints)(void *priv,
++				 const struct exynos9810_bw_result *req);
++};
++
++/*
++ * Pure calculation helpers (kernel + userspace unit tests).
++ */
++
++/*
++ * Compute panel resolution clock in kHz with Samsung's 10% margin and
++ * conservative refresh factor: lcd_w * lcd_h * max(refresh, 60) * 1.1 / 1000 + 1.
++ * Returns 0 on invalid zero dimensions/refresh.
++ */
++static inline u32 exynos9810_bw_calc_vclk_khz(u32 lcd_w, u32 lcd_h, u32 refresh)
++{
++	u64 num;
++
++	if (!lcd_w || !lcd_h || !refresh)
++		return 0;
++
++	/* Samsung dpu_9810/bts.c uses 63 Hz floor for 60 Hz DSI panels. */
++	if (refresh == 60U)
++		refresh = 63U;
++
++	num = (u64)lcd_w * (u64)lcd_h * (u64)refresh * 11ULL;
++#ifdef __KERNEL__
++	return (u32)(div64_u64(num, 10000ULL) + 1ULL);
++#else
++	return (u32)(exynos9810_bw_div64(num, 10000ULL) + 1ULL);
++#endif
++}
++
++/*
++ * Compute a single display layer's read bandwidth in KB/s using Samsung's
++ * bts_bw_calc() formula from bts-exynos9810.c, rearranged to avoid overflow:
++ *   bw = (src_w * src_h * bpp / 8) * vclk_khz * (lcd_w * 11 + 480)
++ *        / (lcd_w * lcd_w * 10 * dst_h)
++ *
++ * Returns 0 for disabled or degenerate layers.
++ */
++static inline u32 exynos9810_bw_calc_layer_kbps(const struct exynos9810_bw_layer *l,
++						u32 lcd_w, u32 vclk_khz)
++{
++	u32 dst_w, dst_h;
++	u64 bytes_frame, num, den;
++
++	if (!l || !l->used || !lcd_w || !vclk_khz || !l->bpp)
++		return 0;
++	if (!l->src_w || !l->src_h || l->dst_x2 <= l->dst_x1 ||
++	    l->dst_y2 <= l->dst_y1)
++		return 0;
++
++	dst_w = l->dst_x2 - l->dst_x1;
++	dst_h = l->dst_y2 - l->dst_y1;
++	(void)dst_w;
++
++	bytes_frame = ((u64)l->src_w * (u64)l->src_h * (u64)l->bpp) / 8ULL;
++	/* Apply Samsung horizontal/overhead factor (lcd_w * 11 + 480) / (lcd_w * 10). */
++#ifdef __KERNEL__
++	num = div64_u64(bytes_frame * (u64)vclk_khz, (u64)lcd_w);
++#else
++	num = exynos9810_bw_div64(bytes_frame * (u64)vclk_khz, (u64)lcd_w);
++#endif
++	num = num * ((u64)lcd_w * 11ULL + 480ULL);
++	den = (u64)lcd_w * 10ULL * (u64)dst_h;
++
++	if (!den)
++		return 0;
++#ifdef __KERNEL__
++	return (u32)div64_u64(num, den);
++#else
++	return (u32)exynos9810_bw_div64(num, den);
++#endif
++}
++
++/*
++ * Convert aggregated bandwidths (KB/s) into minimum MIF and INT frequencies
++ * (kHz) using Samsung's bts_update_bw() formulas from bts-exynos9810.c:
++ *   total_bw = sum(read_kbps) + sum(write_kbps)
++ *   int_bw   = max(max(peak_kbps), sum(read)/NUM_CH, sum(write)/NUM_CH)
++ *   mif_khz  = total_bw * 100 / (BUS_WIDTH * mif_util)
++ *   int_khz  = int_bw   * 100 / (BUS_WIDTH * int_util)
++ */
++static inline void exynos9810_bw_aggregate(const struct exynos9810_bw_vote *votes,
++					   unsigned int count,
++					   unsigned int mif_util,
++					   unsigned int int_util,
++					   struct exynos9810_bw_result *out)
++{
++	u64 bw_r = 0, bw_w = 0, peak = 0;
++	u32 min_mif = 0, min_int = 0;
++	u64 int_bw, calc_mif, calc_int;
++	unsigned int i;
++
++	if (!out)
++		return;
++	out->total_peak_kbps = 0;
++	out->total_read_kbps = 0;
++	out->total_write_kbps = 0;
++	out->min_mif_khz = 0;
++	out->min_int_khz = 0;
++
++	if (!votes || !count)
++		return;
++	if (!mif_util || mif_util > 100U)
++		mif_util = EXYNOS9810_BTS_DEFAULT_MIF_UTIL;
++	if (!int_util || int_util > 100U)
++		int_util = EXYNOS9810_BTS_DEFAULT_INT_UTIL;
++
++	for (i = 0; i < count; i++) {
++		if (!votes[i].active)
++			continue;
++		if (votes[i].peak_kbps > peak)
++			peak = votes[i].peak_kbps;
++		bw_r += votes[i].read_kbps;
++		bw_w += votes[i].write_kbps;
++		if (votes[i].min_mif_khz > min_mif)
++			min_mif = votes[i].min_mif_khz;
++		if (votes[i].min_int_khz > min_int)
++			min_int = votes[i].min_int_khz;
++	}
++
++	int_bw = peak;
++	if (int_bw < (bw_w / EXYNOS9810_BTS_NUM_CHANNELS))
++		int_bw = bw_w / EXYNOS9810_BTS_NUM_CHANNELS;
++	if (int_bw < (bw_r / EXYNOS9810_BTS_NUM_CHANNELS))
++		int_bw = bw_r / EXYNOS9810_BTS_NUM_CHANNELS;
++
++#ifdef __KERNEL__
++	calc_mif = div64_u64((bw_r + bw_w) * 100ULL,
++			     EXYNOS9810_BTS_BUS_WIDTH_BYTES * mif_util);
++	calc_int = div64_u64(int_bw * 100ULL,
++			     EXYNOS9810_BTS_BUS_WIDTH_BYTES * int_util);
++#else
++	calc_mif = exynos9810_bw_div64((bw_r + bw_w) * 100ULL,
++				       EXYNOS9810_BTS_BUS_WIDTH_BYTES * mif_util);
++	calc_int = exynos9810_bw_div64(int_bw * 100ULL,
++				       EXYNOS9810_BTS_BUS_WIDTH_BYTES * int_util);
++#endif
++	if (calc_mif > min_mif)
++		min_mif = (u32)calc_mif;
++	if (calc_int > min_int)
++		min_int = (u32)calc_int;
++
++	out->total_peak_kbps = peak > U32_MAX ? U32_MAX : (u32)peak;
++	out->total_read_kbps = bw_r > U32_MAX ? U32_MAX : (u32)bw_r;
++	out->total_write_kbps = bw_w > U32_MAX ? U32_MAX : (u32)bw_w;
++	out->min_mif_khz = min_mif;
++	out->min_int_khz = min_int;
++}
++
++/*
++ * Check whether two display layers overlap vertically (conservative scanout
++ * overlap matching bts_find_max_bw() in bts-exynos9810.c).
++ */
++static inline u32 exynos9810_bw_aggregate_layers(struct exynos9810_bw_layer *layers,
++						 unsigned int count,
++						 u32 lcd_w, u32 vclk_khz)
++{
++	u32 peak_kbps = 0;
++	unsigned int i, j;
++
++	if (!layers || !count)
++		return 0;
++
++	for (i = 0; i < count; i++) {
++		u32 row_bw;
++
++		if (!layers[i].used)
++			continue;
++		row_bw = exynos9810_bw_calc_layer_kbps(&layers[i], lcd_w, vclk_khz);
++		for (j = i + 1; j < count; j++) {
++			u32 y1, y2;
++
++			if (!layers[j].used)
++				continue;
++			y1 = layers[i].dst_y1 > layers[j].dst_y1 ?
++			     layers[i].dst_y1 : layers[j].dst_y1;
++			y2 = layers[i].dst_y2 < layers[j].dst_y2 ?
++			     layers[i].dst_y2 : layers[j].dst_y2;
++			if (y1 < y2)
++				row_bw += exynos9810_bw_calc_layer_kbps(&layers[j],
++								       lcd_w, vclk_khz);
++		}
++		if (row_bw > peak_kbps)
++			peak_kbps = row_bw;
++	}
++	return peak_kbps;
++}
++
++/*
++ * Return whether a vote transition is an upward raise (must be applied before
++ * hardware configuration changes) or a downward release (must be applied after).
++ */
++static inline bool exynos9810_bw_is_raise(const struct exynos9810_bw_vote *cur,
++					  const struct exynos9810_bw_vote *next)
++{
++	if (!next || !next->active)
++		return false;
++	if (!cur || !cur->active)
++		return true;
++	return next->peak_kbps > cur->peak_kbps ||
++	       next->read_kbps > cur->read_kbps ||
++	       next->write_kbps > cur->write_kbps ||
++	       next->min_mif_khz > cur->min_mif_khz ||
++	       next->min_int_khz > cur->min_int_khz;
++}
++
++/*
++ * Encode TREX RCON/WCON register value per cal_bts9810.c:
++ *   bit 8     : override QoS (!bypass_en)
++ *   bits 15:12: priority (0..0xf)
++ *   bit 0     : blocking logic enable
++ */
++static inline u32 exynos9810_trex_encode_rwcon(u32 priority, bool bypass_en,
++					       bool block_en)
++{
++	u32 val = 0;
++
++	if (!bypass_en)
++		val |= (1U << 8);
++	val |= (priority & 0xfU) << 12;
++	if (block_en)
++		val |= 1U;
++	return val;
++}
++
++/*
++ * Clamp a TREX MO value per cal_bts9810.c set_mo().
++ */
++static inline u32 exynos9810_trex_clamp_mo(u32 mo)
++{
++	if (!mo || mo > EXYNOS9810_BTS_MAX_MO)
++		return EXYNOS9810_BTS_MAX_MO;
++	return mo;
++}
++
++#ifdef __KERNEL__
++#if IS_ENABLED(CONFIG_EXYNOS9810_BW_PROTECT)
++int exynos9810_bw_register_backend(const struct exynos9810_bw_backend *backend);
++void exynos9810_bw_unregister_backend(const struct exynos9810_bw_backend *backend);
++int exynos9810_bw_vote_prepare(enum exynos9810_bw_client client,
++			       const struct exynos9810_bw_vote *vote);
++int exynos9810_bw_vote_commit(enum exynos9810_bw_client client,
++			      const struct exynos9810_bw_vote *vote);
++int exynos9810_bw_vote_release(enum exynos9810_bw_client client);
++void exynos9810_bw_get_aggregate(struct exynos9810_bw_result *out);
++#else
++static inline int exynos9810_bw_register_backend(const struct exynos9810_bw_backend *b)
++{
++	return 0;
++}
++static inline void exynos9810_bw_unregister_backend(const struct exynos9810_bw_backend *b)
++{
++}
++static inline int exynos9810_bw_vote_prepare(enum exynos9810_bw_client c,
++					     const struct exynos9810_bw_vote *v)
++{
++	return 0;
++}
++static inline int exynos9810_bw_vote_commit(enum exynos9810_bw_client c,
++					    const struct exynos9810_bw_vote *v)
++{
++	return 0;
++}
++static inline int exynos9810_bw_vote_release(enum exynos9810_bw_client c)
++{
++	return 0;
++}
++static inline void exynos9810_bw_get_aggregate(struct exynos9810_bw_result *out)
++{
++	if (out) {
++		out->total_peak_kbps = 0;
++		out->total_read_kbps = 0;
++		out->total_write_kbps = 0;
++		out->min_mif_khz = 0;
++		out->min_int_khz = 0;
++	}
++}
++#endif /* CONFIG_EXYNOS9810_BW_PROTECT */
++#endif /* __KERNEL__ */
++
++#endif /* __SOC_SAMSUNG_EXYNOS9810_BW_H__ */

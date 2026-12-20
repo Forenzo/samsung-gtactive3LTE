@@ -1,0 +1,918 @@
+diff --git a/drivers/devfreq/Kconfig b/drivers/devfreq/Kconfig
+index c999c4a1e..88fe27dbc 100644
+--- a/drivers/devfreq/Kconfig
++++ b/drivers/devfreq/Kconfig
+@@ -75,6 +75,17 @@ config DEVFREQ_GOV_PASSIVE
+ 
+ comment "DEVFREQ Drivers"
+ 
++config EXYNOS9810_MEM_DEVFREQ
++	tristate "Samsung Exynos 9810 memory/interconnect DEVFREQ integration"
++	depends on ARCH_EXYNOS || COMPILE_TEST
++	select DEVFREQ_GOV_SIMPLE_ONDEMAND
++	select PM_DEVFREQ_EVENT
++	select EXYNOS9810_BW_PROTECT
++	help
++	  Integrates Exynos 9810 PPMU measurements and BTS bandwidth constraints
++	  with the standard Linux devfreq framework. Active scaling is disabled
++	  by default and requires an ACPM/FVMAP backend to register.
++
+ config ARM_EXYNOS_BUS_DEVFREQ
+ 	tristate "ARM Exynos Generic Memory Bus DEVFREQ Driver"
+ 	depends on ARCH_EXYNOS || COMPILE_TEST
+diff --git a/drivers/devfreq/Makefile b/drivers/devfreq/Makefile
+index 404179d79..906c09d19 100644
+--- a/drivers/devfreq/Makefile
++++ b/drivers/devfreq/Makefile
+@@ -8,6 +8,7 @@ obj-$(CONFIG_DEVFREQ_GOV_USERSPACE)	+= governor_userspace.o
+ obj-$(CONFIG_DEVFREQ_GOV_PASSIVE)	+= governor_passive.o
+ 
+ # DEVFREQ Drivers
++obj-$(CONFIG_EXYNOS9810_MEM_DEVFREQ)	+= exynos9810-mem-devfreq.o
+ obj-$(CONFIG_ARM_EXYNOS_BUS_DEVFREQ)	+= exynos-bus.o
+ obj-$(CONFIG_ARM_HISI_UNCORE_DEVFREQ)	+= hisi_uncore_freq.o
+ obj-$(CONFIG_ARM_IMX_BUS_DEVFREQ)	+= imx-bus.o
+diff --git a/drivers/devfreq/exynos9810-mem-devfreq.c b/drivers/devfreq/exynos9810-mem-devfreq.c
+new file mode 100644
+index 000000000..d70e1c64e
+--- /dev/null
++++ b/drivers/devfreq/exynos9810-mem-devfreq.c
+@@ -0,0 +1,571 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Exynos 9810 memory/interconnect devfreq integration.
++ *
++ * Uses the standard Linux devfreq framework with simple_ondemand governor,
++ * devfreq-event (exynos-ppmu) measurements, dev_pm_qos min/max constraints,
++ * and exynos9810-bw display/GPU bandwidth voting.
++ *
++ * Experimental scaling is DISABLED by default (enable_scaling=0) and never
++ * issues speculative ACPM commands: an ACPM/FVMAP backend owned by the primary
++ * team must register via exynos9810_mem_register_backend().
++ */
++
++#include <linux/devfreq-event.h>
++#include <linux/devfreq.h>
++#include <linux/device.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_opp.h>
++#include <linux/pm_qos.h>
++#include <linux/pm_runtime.h>
++#include <linux/units.h>
++
++#include <soc/samsung/exynos9810-bw.h>
++#include <soc/samsung/exynos9810-mem-devfreq.h>
++#include <soc/samsung/exynos9810-ppmu-calc.h>
++
++static bool enable_scaling;
++module_param(enable_scaling, bool, 0644);
++MODULE_PARM_DESC(enable_scaling,
++		 "Enable active memory frequency requests to registered backend (default: false)");
++
++static unsigned int down_delay_ms = EXYNOS9810_MEM_DEFAULT_DOWN_DELAY_MS;
++module_param(down_delay_ms, uint, 0644);
++MODULE_PARM_DESC(down_delay_ms,
++		 "Minimum hold time in ms before downward MIF transitions (default: 20)");
++
++static unsigned int sat_ratio = 40U;
++module_param(sat_ratio, uint, 0644);
++MODULE_PARM_DESC(sat_ratio,
++		 "PPMU bus utilization saturation ratio percent (default: 40)");
++
++static unsigned int polling_ms = 50U;
++module_param(polling_ms, uint, 0644);
++MODULE_PARM_DESC(polling_ms, "devfreq polling interval in ms (default: 50)");
++
++struct exynos9810_mem_dev {
++	struct device *dev;
++	struct devfreq *devfreq;
++	struct devfreq_simple_ondemand_data gov_data;
++	struct devfreq_event_dev **edevs;
++	unsigned int num_edevs;
++
++	struct mutex lock;
++	struct exynos9810_mem_policy_state state;
++	struct exynos9810_mem_constraints constraints;
++	struct exynos9810_bw_backend bw_backend;
++	const struct exynos9810_mem_backend *hw_backend;
++
++	bool meas_valid;
++	unsigned int last_error_count;
++};
++
++static struct exynos9810_mem_dev *g_mem_dev;
++static DEFINE_MUTEX(g_mem_lock);
++static const struct exynos9810_mem_backend *g_pending_backend;
++
++static u32 exynos9810_mem_measured_khz_locked(struct exynos9810_mem_dev *mdev,
++					      enum exynos9810_mem_domain dom)
++{
++	/*
++	 * Strict contract: 0 means unknown. Never substitute last requested
++	 * frequency for a measured hardware clock rate.
++	 */
++	if (!mdev->hw_backend || !mdev->hw_backend->get_freq_khz)
++		return 0;
++	return mdev->hw_backend->get_freq_khz(mdev->hw_backend->priv, dom);
++}
++
++static int exynos9810_mem_apply_locked(struct exynos9810_mem_dev *mdev,
++				       u32 gov_mif_khz, bool meas_valid)
++{
++	struct exynos9810_mem_decision dec;
++	u64 now_ms = jiffies_to_msecs(jiffies_64);
++	int ret = 0;
++
++	if (mdev->state.suspended)
++		return 0;
++
++	mdev->constraints.down_delay_ms = down_delay_ms;
++	mdev->constraints.external_min_khz =
++		(u32)(dev_pm_qos_read_value(mdev->dev, DEV_PM_QOS_MIN_FREQUENCY) / HZ_PER_KHZ);
++	{
++		s32 qos_max = dev_pm_qos_read_value(mdev->dev, DEV_PM_QOS_MAX_FREQUENCY);
++
++		mdev->constraints.external_max_khz =
++			(qos_max > 0 && qos_max < PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE) ?
++			(u32)(qos_max / HZ_PER_KHZ) : 0;
++	}
++
++	exynos9810_mem_decide(&mdev->state, &mdev->constraints,
++			      gov_mif_khz, meas_valid, now_ms, &dec);
++
++	if (dec.target_mif_khz == mdev->state.requested_mif_khz &&
++	    dec.target_int_khz == mdev->state.requested_int_khz)
++		return 0;
++
++	if (!READ_ONCE(enable_scaling) || !mdev->hw_backend ||
++	    !mdev->hw_backend->set_freq_khz) {
++		/* Observe-only mode: record policy decision without touching HW. */
++		dev_dbg(mdev->dev,
++			"observe-only: would request mif=%u kHz int=%u kHz (fallback=%d deferred=%d)\n",
++			dec.target_mif_khz, dec.target_int_khz,
++			dec.used_fallback, dec.deferred_down);
++		return 0;
++	}
++
++	ret = mdev->hw_backend->set_freq_khz(mdev->hw_backend->priv,
++					     dec.target_mif_khz,
++					     dec.target_int_khz);
++	if (ret) {
++		mdev->last_error_count++;
++		dev_warn_ratelimited(mdev->dev,
++				     "backend %s failed for mif=%u int=%u kHz: %d\n",
++				     mdev->hw_backend->name ?: "unnamed",
++				     dec.target_mif_khz, dec.target_int_khz,
++				     ret);
++		return ret;
++	}
++
++	mdev->state.requested_mif_khz = dec.target_mif_khz;
++	mdev->state.requested_int_khz = dec.target_int_khz;
++	return 0;
++}
++
++static int exynos9810_mem_bw_apply(void *priv,
++				   const struct exynos9810_bw_result *req)
++{
++	struct exynos9810_mem_dev *mdev = priv;
++	int ret;
++
++	mutex_lock(&mdev->lock);
++	mdev->constraints.display_min_khz = req->min_mif_khz;
++	mdev->constraints.display_int_min_khz = req->min_int_khz;
++	/* Apply immediately when bandwidth protection raises floor. */
++	ret = exynos9810_mem_apply_locked(mdev, req->min_mif_khz,
++					  mdev->meas_valid);
++	mutex_unlock(&mdev->lock);
++
++	return ret;
++}
++
++static int exynos9810_mem_target(struct device *dev, unsigned long *freq, u32 flags)
++{
++	struct exynos9810_mem_dev *mdev = dev_get_drvdata(dev);
++	u32 req_khz = (u32)(*freq / HZ_PER_KHZ);
++	int ret;
++
++	mutex_lock(&mdev->lock);
++	ret = exynos9810_mem_apply_locked(mdev, req_khz, mdev->meas_valid);
++	if (!ret && mdev->state.requested_mif_khz)
++		*freq = (unsigned long)mdev->state.requested_mif_khz * HZ_PER_KHZ;
++	mutex_unlock(&mdev->lock);
++
++	return ret;
++}
++
++static int exynos9810_mem_get_dev_status(struct device *dev,
++					 struct devfreq_dev_status *stat)
++{
++	struct exynos9810_mem_dev *mdev = dev_get_drvdata(dev);
++	u64 max_load = 0, max_total = 0;
++	unsigned int i;
++	bool valid = false;
++	u32 cur_khz;
++
++	mutex_lock(&mdev->lock);
++	cur_khz = exynos9810_mem_measured_khz_locked(mdev, EXYNOS9810_MEM_MIF);
++	/* Keep current_frequency honest: 0 if hardware rate is unknown. */
++	stat->current_frequency = (unsigned long)cur_khz * HZ_PER_KHZ;
++
++	for (i = 0; i < mdev->num_edevs; i++) {
++		struct devfreq_event_data edata;
++		int ret;
++
++		if (!mdev->edevs[i])
++			continue;
++		ret = devfreq_event_get_event(mdev->edevs[i], &edata);
++		if (!ret && edata.total_count > 0) {
++			if (!valid || edata.load_count > max_load) {
++				max_load = edata.load_count;
++				max_total = edata.total_count;
++				valid = true;
++			}
++		}
++		devfreq_event_set_event(mdev->edevs[i]);
++	}
++
++	mdev->meas_valid = valid;
++	if (!valid) {
++		stat->busy_time = 0;
++		stat->total_time = 0;
++		mutex_unlock(&mdev->lock);
++		return 0;
++	}
++
++	stat->busy_time = exynos9810_ppmu_util_pct(max_load, max_total,
++						   sat_ratio ? sat_ratio : 40U);
++	stat->total_time = 100UL;
++	mutex_unlock(&mdev->lock);
++
++	return 0;
++}
++
++static int exynos9810_mem_get_cur_freq(struct device *dev, unsigned long *freq)
++{
++	struct exynos9810_mem_dev *mdev = dev_get_drvdata(dev);
++	u32 khz;
++
++	mutex_lock(&mdev->lock);
++	khz = exynos9810_mem_measured_khz_locked(mdev, EXYNOS9810_MEM_MIF);
++	mutex_unlock(&mdev->lock);
++
++	*freq = (unsigned long)khz * HZ_PER_KHZ;
++	return 0;
++}
++
++static struct devfreq_dev_profile exynos9810_mem_profile = {
++	.initial_freq	= (unsigned long)EXYNOS9810_ECT_MIF_MAX_KHZ * HZ_PER_KHZ,
++	.polling_ms	= 50,
++	.target		= exynos9810_mem_target,
++	.get_dev_status	= exynos9810_mem_get_dev_status,
++	.get_cur_freq	= exynos9810_mem_get_cur_freq,
++};
++
++static ssize_t measured_freq_khz_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct exynos9810_mem_dev *mdev = dev_get_drvdata(dev);
++	u32 khz;
++
++	mutex_lock(&mdev->lock);
++	khz = exynos9810_mem_measured_khz_locked(mdev, EXYNOS9810_MEM_MIF);
++	mutex_unlock(&mdev->lock);
++	return sysfs_emit(buf, "%u\n", khz);
++}
++static DEVICE_ATTR_RO(measured_freq_khz);
++
++static ssize_t requested_freq_khz_show(struct device *dev,
++				       struct device_attribute *attr, char *buf)
++{
++	struct exynos9810_mem_dev *mdev = dev_get_drvdata(dev);
++	u32 khz;
++
++	mutex_lock(&mdev->lock);
++	khz = mdev->state.requested_mif_khz;
++	mutex_unlock(&mdev->lock);
++	return sysfs_emit(buf, "%u\n", khz);
++}
++static DEVICE_ATTR_RO(requested_freq_khz);
++
++static ssize_t display_floor_khz_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct exynos9810_mem_dev *mdev = dev_get_drvdata(dev);
++	u32 khz;
++
++	mutex_lock(&mdev->lock);
++	khz = mdev->constraints.display_min_khz;
++	mutex_unlock(&mdev->lock);
++	return sysfs_emit(buf, "%u\n", khz);
++}
++static DEVICE_ATTR_RO(display_floor_khz);
++
++static ssize_t min_int_khz_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct exynos9810_mem_dev *mdev = dev_get_drvdata(dev);
++	u32 khz;
++
++	mutex_lock(&mdev->lock);
++	khz = mdev->state.requested_int_khz;
++	mutex_unlock(&mdev->lock);
++	return sysfs_emit(buf, "%u\n", khz);
++}
++static DEVICE_ATTR_RO(min_int_khz);
++
++static ssize_t backend_attached_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct exynos9810_mem_dev *mdev = dev_get_drvdata(dev);
++	const char *name;
++
++	mutex_lock(&mdev->lock);
++	name = mdev->hw_backend ? (mdev->hw_backend->name ?: "unnamed") : "none";
++	mutex_unlock(&mdev->lock);
++	return sysfs_emit(buf, "%s\n", name);
++}
++static DEVICE_ATTR_RO(backend_attached);
++
++static struct attribute *exynos9810_mem_attrs[] = {
++	&dev_attr_measured_freq_khz.attr,
++	&dev_attr_requested_freq_khz.attr,
++	&dev_attr_display_floor_khz.attr,
++	&dev_attr_min_int_khz.attr,
++	&dev_attr_backend_attached.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(exynos9810_mem);
++
++static void exynos9810_mem_sync_limits_locked(struct exynos9810_mem_dev *mdev)
++{
++	u32 mif_min = 0, mif_max = 0, int_min = 0, int_max = 0;
++
++	mdev->constraints.hw_min_khz = EXYNOS9810_ECT_MIF_MIN_KHZ;
++	mdev->constraints.hw_max_khz = EXYNOS9810_ECT_MIF_MAX_KHZ;
++	mdev->constraints.safe_fallback_khz = EXYNOS9810_ECT_MIF_MAX_KHZ;
++
++	if (mdev->hw_backend && mdev->hw_backend->get_limits_khz &&
++	    !mdev->hw_backend->get_limits_khz(mdev->hw_backend->priv,
++					      &mif_min, &mif_max,
++					      &int_min, &int_max)) {
++		if (mif_min)
++			mdev->constraints.hw_min_khz = mif_min;
++		if (mif_max) {
++			mdev->constraints.hw_max_khz = mif_max;
++			mdev->constraints.safe_fallback_khz = mif_max;
++		}
++	}
++}
++
++int exynos9810_mem_register_backend(const struct exynos9810_mem_backend *backend)
++{
++	struct exynos9810_mem_dev *mdev;
++
++	if (!backend || !backend->set_freq_khz)
++		return -EINVAL;
++
++	mutex_lock(&g_mem_lock);
++	if (g_pending_backend && g_pending_backend != backend) {
++		mutex_unlock(&g_mem_lock);
++		return -EBUSY;
++	}
++	g_pending_backend = backend;
++	mdev = g_mem_dev;
++	if (mdev) {
++		mutex_lock(&mdev->lock);
++		mdev->hw_backend = backend;
++		exynos9810_mem_sync_limits_locked(mdev);
++		mutex_unlock(&mdev->lock);
++	}
++	mutex_unlock(&g_mem_lock);
++
++	pr_info("exynos9810-mem-devfreq: backend '%s' attached (scaling=%d)\n",
++		backend->name ?: "unnamed", READ_ONCE(enable_scaling));
++	return 0;
++}
++EXPORT_SYMBOL_GPL(exynos9810_mem_register_backend);
++
++void exynos9810_mem_unregister_backend(const struct exynos9810_mem_backend *backend)
++{
++	struct exynos9810_mem_dev *mdev;
++
++	mutex_lock(&g_mem_lock);
++	if (g_pending_backend == backend)
++		g_pending_backend = NULL;
++	mdev = g_mem_dev;
++	if (mdev) {
++		mutex_lock(&mdev->lock);
++		if (mdev->hw_backend == backend)
++			mdev->hw_backend = NULL;
++		mutex_unlock(&mdev->lock);
++	}
++	mutex_unlock(&g_mem_lock);
++}
++EXPORT_SYMBOL_GPL(exynos9810_mem_unregister_backend);
++
++int exynos9810_mem_set_thermal_max_khz(u32 max_mif_khz)
++{
++	struct exynos9810_mem_dev *mdev;
++	int ret = 0;
++
++	mutex_lock(&g_mem_lock);
++	mdev = g_mem_dev;
++	if (!mdev) {
++		mutex_unlock(&g_mem_lock);
++		return -ENODEV;
++	}
++	mutex_lock(&mdev->lock);
++	mdev->constraints.thermal_max_khz = max_mif_khz;
++	ret = exynos9810_mem_apply_locked(mdev, mdev->state.requested_mif_khz,
++					  mdev->meas_valid);
++	mutex_unlock(&mdev->lock);
++	mutex_unlock(&g_mem_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(exynos9810_mem_set_thermal_max_khz);
++
++static int exynos9810_mem_suspend(struct device *dev)
++{
++	struct exynos9810_mem_dev *mdev = dev_get_drvdata(dev);
++	unsigned int i;
++
++	mutex_lock(&mdev->lock);
++	mdev->state.suspended = true;
++	mdev->meas_valid = false;
++	mutex_unlock(&mdev->lock);
++
++	devfreq_suspend_device(mdev->devfreq);
++	for (i = 0; i < mdev->num_edevs; i++) {
++		if (mdev->edevs[i])
++			devfreq_event_disable_edev(mdev->edevs[i]);
++	}
++	return 0;
++}
++
++static int exynos9810_mem_resume(struct device *dev)
++{
++	struct exynos9810_mem_dev *mdev = dev_get_drvdata(dev);
++	unsigned int i;
++
++	for (i = 0; i < mdev->num_edevs; i++) {
++		if (!mdev->edevs[i])
++			continue;
++		if (!devfreq_event_enable_edev(mdev->edevs[i]))
++			devfreq_event_set_event(mdev->edevs[i]);
++	}
++
++	mutex_lock(&mdev->lock);
++	mdev->state.suspended = false;
++	mdev->meas_valid = false;
++	mutex_unlock(&mdev->lock);
++
++	devfreq_resume_device(mdev->devfreq);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(exynos9810_mem_pm_ops,
++				exynos9810_mem_suspend,
++				exynos9810_mem_resume);
++
++static int exynos9810_mem_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct exynos9810_mem_dev *mdev;
++	unsigned int i;
++	int count, ret;
++
++	mdev = devm_kzalloc(dev, sizeof(*mdev), GFP_KERNEL);
++	if (!mdev)
++		return -ENOMEM;
++	mdev->dev = dev;
++	mutex_init(&mdev->lock);
++	platform_set_drvdata(pdev, mdev);
++
++	/* Populate unvalidated factory ECT candidate OPPs for devfreq core. */
++	for (i = 0; i < ARRAY_SIZE(exynos9810_ect_mif_candidates_khz); i++) {
++		ret = dev_pm_opp_add(dev,
++				     (unsigned long)exynos9810_ect_mif_candidates_khz[i] * HZ_PER_KHZ,
++				     0);
++		if (ret && ret != -EEXIST)
++			dev_warn(dev, "failed to add candidate OPP %u kHz: %d\n",
++				 exynos9810_ect_mif_candidates_khz[i], ret);
++	}
++
++	count = devfreq_event_get_edev_count(dev, "devfreq-events");
++	if (count > 0) {
++		mdev->edevs = devm_kcalloc(dev, count, sizeof(*mdev->edevs),
++					   GFP_KERNEL);
++		if (!mdev->edevs) {
++			ret = -ENOMEM;
++			goto err_opp;
++		}
++		mdev->num_edevs = count;
++		for (i = 0; i < mdev->num_edevs; i++) {
++			mdev->edevs[i] = devfreq_event_get_edev_by_phandle(dev,
++							"devfreq-events", i);
++			if (IS_ERR(mdev->edevs[i])) {
++				ret = PTR_ERR(mdev->edevs[i]);
++				goto err_opp;
++			}
++		}
++	}
++
++	mdev->gov_data.upthreshold = EXYNOS9810_MEM_DEFAULT_UPTHRESHOLD;
++	mdev->gov_data.downdifferential = EXYNOS9810_MEM_DEFAULT_DOWNDIFF;
++	exynos9810_mem_profile.polling_ms = polling_ms;
++	exynos9810_mem_sync_limits_locked(mdev);
++
++	mdev->devfreq = devm_devfreq_add_device(dev, &exynos9810_mem_profile,
++						DEVFREQ_GOV_SIMPLE_ONDEMAND,
++						&mdev->gov_data);
++	if (IS_ERR(mdev->devfreq)) {
++		ret = PTR_ERR(mdev->devfreq);
++		goto err_opp;
++	}
++
++	for (i = 0; i < mdev->num_edevs; i++) {
++		if (!mdev->edevs[i])
++			continue;
++		if (!devfreq_event_enable_edev(mdev->edevs[i]))
++			devfreq_event_set_event(mdev->edevs[i]);
++	}
++
++	mdev->bw_backend.name = "exynos9810-mem-devfreq";
++	mdev->bw_backend.priv = mdev;
++	mdev->bw_backend.apply_constraints = exynos9810_mem_bw_apply;
++	exynos9810_bw_register_backend(&mdev->bw_backend);
++
++	mutex_lock(&g_mem_lock);
++	g_mem_dev = mdev;
++	if (g_pending_backend) {
++		mutex_lock(&mdev->lock);
++		mdev->hw_backend = g_pending_backend;
++		exynos9810_mem_sync_limits_locked(mdev);
++		mutex_unlock(&mdev->lock);
++	}
++	mutex_unlock(&g_mem_lock);
++
++	dev_info(dev, "registered (edevs=%u, enable_scaling=%d, backend=%s)\n",
++		 mdev->num_edevs, READ_ONCE(enable_scaling),
++		 mdev->hw_backend ? (mdev->hw_backend->name ?: "unnamed") : "none");
++	return 0;
++
++err_opp:
++	dev_pm_opp_remove_all_dynamic(dev);
++	return ret;
++}
++
++static void exynos9810_mem_remove(struct platform_device *pdev)
++{
++	struct exynos9810_mem_dev *mdev = platform_get_drvdata(pdev);
++	unsigned int i;
++
++	mutex_lock(&g_mem_lock);
++	if (g_mem_dev == mdev)
++		g_mem_dev = NULL;
++	mutex_unlock(&g_mem_lock);
++
++	exynos9810_bw_unregister_backend(&mdev->bw_backend);
++	for (i = 0; i < mdev->num_edevs; i++) {
++		if (mdev->edevs[i])
++			devfreq_event_disable_edev(mdev->edevs[i]);
++	}
++	dev_pm_opp_remove_all_dynamic(&pdev->dev);
++}
++
++static const struct of_device_id exynos9810_mem_of_match[] = {
++	{ .compatible = "samsung,exynos9810-mem-devfreq" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, exynos9810_mem_of_match);
++
++static struct platform_driver exynos9810_mem_driver = {
++	.probe		= exynos9810_mem_probe,
++	.remove		= exynos9810_mem_remove,
++	.driver = {
++		.name		= "exynos9810-mem-devfreq",
++		.of_match_table	= exynos9810_mem_of_match,
++		.dev_groups	= exynos9810_mem_groups,
++		.pm		= pm_sleep_ptr(&exynos9810_mem_pm_ops),
++	},
++};
++module_platform_driver(exynos9810_mem_driver);
++
++MODULE_DESCRIPTION("Exynos 9810 memory/interconnect devfreq integration");
++MODULE_LICENSE("GPL");
+diff --git a/include/soc/samsung/exynos9810-mem-devfreq.h b/include/soc/samsung/exynos9810-mem-devfreq.h
+new file mode 100644
+index 000000000..3181b2f36
+--- /dev/null
++++ b/include/soc/samsung/exynos9810-mem-devfreq.h
+@@ -0,0 +1,301 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Exynos 9810 memory/interconnect devfreq backend interface and scaling policy.
++ *
++ * Factory ECT candidate tables and MIF-to-INT minimum dependency pairs reflect
++ * the recovered SM-T575 GEN/MINLOCK tables documented in scripts/t575-ect/.
++ * They are UNVALIDATED factory candidates, NOT live silicon operating points.
++ *
++ * The primary team owns ACPM/FVMAP validation, active silicon limits and direct
++ * MIF/INT frequency requests. This header defines the backend contract so the
++ * devfreq scaling layer can connect cleanly once that backend is ready.
++ */
++#ifndef __SOC_SAMSUNG_EXYNOS9810_MEM_DEVFREQ_H__
++#define __SOC_SAMSUNG_EXYNOS9810_MEM_DEVFREQ_H__
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#else
++#include <stdbool.h>
++#include <stdint.h>
++typedef uint32_t u32;
++typedef uint64_t u64;
++#endif
++
++enum exynos9810_mem_domain {
++	EXYNOS9810_MEM_MIF = 0,
++	EXYNOS9810_MEM_INT,
++	EXYNOS9810_MEM_DOMAIN_MAX,
++};
++
++/* Recovered factory GEN limits (kHz) from scripts/t575-ect/ */
++#define EXYNOS9810_ECT_MIF_MIN_KHZ	421000U
++#define EXYNOS9810_ECT_MIF_MAX_KHZ	1794000U
++#define EXYNOS9810_ECT_INT_MIN_KHZ	107000U
++#define EXYNOS9810_ECT_INT_MAX_KHZ	534000U
++#define EXYNOS9810_ECT_FSYS0_MIN_KHZ	73000U
++#define EXYNOS9810_ECT_FSYS0_MAX_KHZ	336000U
++#define EXYNOS9810_ECT_DISP_MIN_KHZ	134000U
++#define EXYNOS9810_ECT_DISP_MAX_KHZ	534000U
++
++/* Default downscale hold time matching starlte_16.dts delay_time_list = "20". */
++#define EXYNOS9810_MEM_DEFAULT_DOWN_DELAY_MS	20U
++#define EXYNOS9810_MEM_DEFAULT_UPTHRESHOLD	40U
++#define EXYNOS9810_MEM_DEFAULT_DOWNDIFF		5U
++
++/*
++ * Candidate MIF frequencies (ascending, kHz) — recovered factory ECT values.
++ */
++static const u32 exynos9810_ect_mif_candidates_khz[] = {
++	421000U, 546000U, 676000U, 845000U,
++	1014000U, 1352000U, 1539000U, 1794000U,
++};
++
++/*
++ * Candidate INT frequencies (ascending, kHz) — recovered factory ECT values.
++ */
++static const u32 exynos9810_ect_int_candidates_khz[] = {
++	107000U, 178000U, 267000U, 336000U, 400000U, 534000U,
++};
++
++/*
++ * Recovered MIF -> minimum INT dependency table (kHz).
++ * Active dependency enforcement on hardware remains owned by the primary team;
++ * this table lets the devfreq layer compute conservative paired INT requests.
++ */
++struct exynos9810_mem_dep_entry {
++	u32 mif_khz;
++	u32 min_int_khz;
++};
++
++static const struct exynos9810_mem_dep_entry exynos9810_ect_mif_to_int[] = {
++	{  421000U, 107000U },
++	{  546000U, 107000U },
++	{  676000U, 107000U },
++	{  845000U, 107000U },
++	{ 1014000U, 107000U },
++	{ 1352000U, 336000U },
++	{ 1539000U, 336000U },
++	{ 1794000U, 400000U },
++};
++
++/*
++ * Return the minimum INT frequency (kHz) required for the given MIF frequency
++ * according to the recovered factory ECT dependency table.
++ * For any MIF above the table maximum, conservatively returns the highest
++ * dependency INT frequency.
++ */
++static inline u32 exynos9810_mem_min_int_for_mif(u32 mif_khz)
++{
++	unsigned int i;
++	unsigned int n = sizeof(exynos9810_ect_mif_to_int) /
++			 sizeof(exynos9810_ect_mif_to_int[0]);
++
++	for (i = 0; i < n; i++) {
++		if (mif_khz <= exynos9810_ect_mif_to_int[i].mif_khz)
++			return exynos9810_ect_mif_to_int[i].min_int_khz;
++	}
++	return exynos9810_ect_mif_to_int[n - 1].min_int_khz;
++}
++
++/*
++ * Snap a requested frequency (kHz) up to the lowest candidate level >= target,
++ * clamped to the recovered table bounds. Returns 0 if table is empty.
++ */
++static inline u32 exynos9810_mem_ceil_freq(const u32 *table, unsigned int n,
++					   u32 target_khz)
++{
++	unsigned int i;
++
++	if (!table || !n)
++		return 0;
++	for (i = 0; i < n; i++) {
++		if (table[i] >= target_khz)
++			return table[i];
++	}
++	return table[n - 1];
++}
++
++/*
++ * Snap a requested frequency (kHz) down to the highest candidate level <= target,
++ * clamped to the lowest level. Returns 0 if table is empty.
++ */
++static inline u32 exynos9810_mem_floor_freq(const u32 *table, unsigned int n,
++					    u32 target_khz)
++{
++	unsigned int i;
++
++	if (!table || !n)
++		return 0;
++	for (i = n; i > 0; i--) {
++		if (table[i - 1] <= target_khz)
++			return table[i - 1];
++	}
++	return table[0];
++}
++
++/*
++ * Backend contract implemented by the primary team's ACPM/FVMAP driver
++ * (or mock callbacks in offline tests).
++ *
++ * Contract rules:
++ *  - get_freq_khz() returns 0 when hardware frequency is UNKNOWN.
++ *    A cached requested frequency MUST NEVER be returned as measured.
++ *  - set_freq_khz() enforces live FVMAP limits and hardware dependencies.
++ *  - If get_freq_khz is NULL or returns 0, measured_freq_khz is reported as 0.
++ */
++struct exynos9810_mem_backend {
++	const char *name;
++	void *priv;
++	int (*set_freq_khz)(void *priv, u32 mif_khz, u32 int_khz);
++	u32 (*get_freq_khz)(void *priv, enum exynos9810_mem_domain domain);
++	/* Optional: active silicon bounds discovered from FVMAP (0 = keep default). */
++	int (*get_limits_khz)(void *priv, u32 *mif_min, u32 *mif_max,
++			      u32 *int_min, u32 *int_max);
++};
++
++/*
++ * Pure state/policy helper shared between kernel driver and host unit tests.
++ */
++struct exynos9810_mem_constraints {
++	u32 hw_min_khz;
++	u32 hw_max_khz;
++	u32 display_min_khz;
++	u32 external_min_khz;
++	u32 external_max_khz;	/* 0 = no external max */
++	u32 thermal_max_khz;	/* 0 = no thermal cap */
++	u32 safe_fallback_khz;	/* used when measurements unavailable */
++	u32 display_int_min_khz;
++	u32 down_delay_ms;
++};
++
++struct exynos9810_mem_decision {
++	u32 target_mif_khz;
++	u32 target_int_khz;
++	bool deferred_down;
++	bool used_fallback;
++};
++
++struct exynos9810_mem_policy_state {
++	u32 requested_mif_khz;	/* last requested, NOT measured hardware freq */
++	u32 requested_int_khz;
++	u64 last_up_ms;
++	bool suspended;
++};
++
++/*
++ * Evaluate a target MIF/INT request given governor demand, constraints,
++ * measurement validity, and timing for rapid-up / controlled-down transitions.
++ *
++ * Precedence (safety first):
++ *  1. Compute effective ceiling = min(hw_max, external_max, thermal_max).
++ *     Thermal cap always caps upward requests to protect hardware.
++ *  2. Compute effective floor = max(hw_min, display_min, external_min).
++ *  3. If measurement is unavailable, hold at least max(floor, safe_fallback).
++ *  4. If effective ceiling < floor, clamp target to effective ceiling? No:
++ *     thermal cap wins over soft external min, while display underrun floor
++ *     is preserved only up to hardware max. Here: thermal_max caps demand
++ *     first, then hw_max hard-caps everything.
++ *  5. Upward transitions apply immediately (0 ms delay) and update last_up_ms.
++ *  6. Downward transitions wait until (now_ms - last_up_ms) >= down_delay_ms,
++ *     unless an external/thermal ceiling forces an immediate drop.
++ *  7. Paired INT minimum = max(display_int_min, min_int_for_mif(target_mif)).
++ */
++static inline void exynos9810_mem_decide(struct exynos9810_mem_policy_state *st,
++					   const struct exynos9810_mem_constraints *c,
++					   u32 gov_mif_khz,
++					   bool meas_valid,
++					   u64 now_ms,
++					   struct exynos9810_mem_decision *out)
++{
++	u32 hard_max, ceil_khz, floor_khz, desired, target_mif, target_int;
++	bool used_fallback = false, deferred_down = false;
++	const u32 *mif_tbl = exynos9810_ect_mif_candidates_khz;
++	const unsigned int mif_n = sizeof(exynos9810_ect_mif_candidates_khz) /
++				   sizeof(exynos9810_ect_mif_candidates_khz[0]);
++	const u32 *int_tbl = exynos9810_ect_int_candidates_khz;
++	const unsigned int int_n = sizeof(exynos9810_ect_int_candidates_khz) /
++				   sizeof(exynos9810_ect_int_candidates_khz[0]);
++
++	hard_max = c->hw_max_khz ? c->hw_max_khz : EXYNOS9810_ECT_MIF_MAX_KHZ;
++	ceil_khz = hard_max;
++	if (c->external_max_khz && c->external_max_khz < ceil_khz)
++		ceil_khz = c->external_max_khz;
++	if (c->thermal_max_khz && c->thermal_max_khz < ceil_khz)
++		ceil_khz = c->thermal_max_khz;
++
++	floor_khz = c->hw_min_khz ? c->hw_min_khz : EXYNOS9810_ECT_MIF_MIN_KHZ;
++	if (c->display_min_khz > floor_khz)
++		floor_khz = c->display_min_khz;
++	if (c->external_min_khz > floor_khz)
++		floor_khz = c->external_min_khz;
++
++	if (!meas_valid) {
++		u32 fb = c->safe_fallback_khz ? c->safe_fallback_khz :
++			 EXYNOS9810_ECT_MIF_MAX_KHZ;
++		desired = fb > floor_khz ? fb : floor_khz;
++		used_fallback = true;
++	} else {
++		desired = gov_mif_khz > floor_khz ? gov_mif_khz : floor_khz;
++	}
++
++	/* Thermal/external ceiling strictly caps requested frequency. */
++	if (desired > ceil_khz)
++		desired = ceil_khz;
++
++	/* Snap to valid candidate OPP within ceiling. */
++	target_mif = exynos9810_mem_ceil_freq(mif_tbl, mif_n, desired);
++	if (target_mif > ceil_khz)
++		target_mif = exynos9810_mem_floor_freq(mif_tbl, mif_n, ceil_khz);
++
++	if (target_mif > st->requested_mif_khz) {
++		/* Rapid upward transition. */
++		st->last_up_ms = now_ms;
++	} else if (target_mif < st->requested_mif_khz) {
++		/*
++		 * Controlled downward transition: respect down_delay_ms unless
++		 * the current requested frequency exceeds the active ceiling
++		 * (thermal or external max cap must drop immediately).
++		 */
++		bool forced_drop = st->requested_mif_khz > ceil_khz;
++
++		if (!forced_drop && c->down_delay_ms &&
++		    now_ms >= st->last_up_ms &&
++		    (now_ms - st->last_up_ms) < (u64)c->down_delay_ms) {
++			target_mif = st->requested_mif_khz;
++			deferred_down = true;
++		}
++	}
++
++	target_int = exynos9810_mem_min_int_for_mif(target_mif);
++	if (c->display_int_min_khz > target_int)
++		target_int = c->display_int_min_khz;
++	target_int = exynos9810_mem_ceil_freq(int_tbl, int_n, target_int);
++
++	out->target_mif_khz = target_mif;
++	out->target_int_khz = target_int;
++	out->deferred_down = deferred_down;
++	out->used_fallback = used_fallback;
++}
++
++#ifdef __KERNEL__
++#if IS_ENABLED(CONFIG_EXYNOS9810_MEM_DEVFREQ)
++int exynos9810_mem_register_backend(const struct exynos9810_mem_backend *backend);
++void exynos9810_mem_unregister_backend(const struct exynos9810_mem_backend *backend);
++int exynos9810_mem_set_thermal_max_khz(u32 max_mif_khz);
++#else
++static inline int exynos9810_mem_register_backend(const struct exynos9810_mem_backend *b)
++{
++	return 0;
++}
++static inline void exynos9810_mem_unregister_backend(const struct exynos9810_mem_backend *b)
++{
++}
++static inline int exynos9810_mem_set_thermal_max_khz(u32 max_mif_khz)
++{
++	return 0;
++}
++#endif
++#endif /* __KERNEL__ */
++
++#endif /* __SOC_SAMSUNG_EXYNOS9810_MEM_DEVFREQ_H__ */

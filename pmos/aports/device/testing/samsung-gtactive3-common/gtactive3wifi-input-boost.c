@@ -64,6 +64,7 @@ static char devname[1 + MAX_DEVS][PATH_MAX];
 static char down[1 + MAX_DEVS];	/* BTN_TOUCH held on that device */
 static int ndev;
 static volatile sig_atomic_t stop;
+static volatile sig_atomic_t reload_caps;
 
 static long long now_ms(void)
 {
@@ -140,13 +141,14 @@ static void restore_floors(void)
 
 	for (i = 0; i < npol; i++) {
 		struct policy *p = &pol[i];
-		long now;
+		long now, max;
 
 		if (p->found < 0 || p->written < 0)
 			continue;
-		/* ours, or ours lowered to a cap set later: give it back */
+		/* ours, or ours lowered by the kernel to a tighter max cap: give it back */
 		now = read_khz(p->min_path);
-		if (now == p->written || now == read_khz(p->max_path))
+		max = read_khz(p->max_path);
+		if (now == p->written || (max > 0 && p->written > max && now == max))
 			write_khz(p->min_path, p->found);
 		else
 			printf("%s: left at %ld (changed by someone else)\n",
@@ -274,6 +276,21 @@ static int drain(int i)
 	}
 }
 
+static int parse_khz(const char *s, long *out)
+{
+	char *end = NULL;
+	long v;
+
+	if (!s || !*s)
+		return -1;
+	errno = 0;
+	v = strtol(s, &end, 10);
+	if (errno || end == s || *end != '\0' || v < 0)
+		return -1;
+	*out = v;
+	return 0;
+}
+
 static int parse_policy(char *arg)
 {
 	char *rest = strchr(arg, ':'), *boost;
@@ -283,12 +300,12 @@ static int parse_policy(char *arg)
 		return -1;
 	*rest++ = 0;
 	*boost++ = 0;
+	if (parse_khz(rest, &p->rest) || parse_khz(boost, &p->boost))
+		return -1;
 	snprintf(p->min_path, sizeof(p->min_path), "%s/scaling_min_freq", arg);
 	snprintf(p->max_path, sizeof(p->max_path), "%s/scaling_max_freq", arg);
 	p->found = -1;
 	p->written = -1;
-	p->rest = strtol(rest, NULL, 10);
-	p->boost = strtol(boost, NULL, 10);
 	printf("%s: resting floor %ld kHz, touched %ld kHz\n", arg, p->rest,
 	       p->boost);
 	npol++;
@@ -307,8 +324,10 @@ static int held(void)
 
 static void on_signal(int sig)
 {
-	(void)sig;
-	stop = 1;
+	if (sig == SIGUSR1)
+		reload_caps = 1;
+	else
+		stop = 1;
 }
 
 int main(int argc, char **argv)
@@ -324,7 +343,8 @@ int main(int argc, char **argv)
 	while ((opt = getopt(argc, argv, "t:d:")) != -1) {
 		switch (opt) {
 		case 't':
-			tail = strtol(optarg, NULL, 10);
+			if (parse_khz(optarg, &tail))
+				goto usage;
 			break;
 		case 'd':
 			explicit = 1;
@@ -345,11 +365,14 @@ int main(int argc, char **argv)
 	sigemptyset(&block);
 	sigaddset(&block, SIGTERM);
 	sigaddset(&block, SIGINT);
+	sigaddset(&block, SIGUSR1);
 	sigprocmask(SIG_BLOCK, &block, &unblocked);
 	sigdelset(&unblocked, SIGTERM);
 	sigdelset(&unblocked, SIGINT);
+	sigdelset(&unblocked, SIGUSR1);
 	sigaction(SIGTERM, &sa, NULL);
 	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGUSR1, &sa, NULL);
 
 	if (!explicit) {
 		pfd[0].fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -367,6 +390,10 @@ int main(int argc, char **argv)
 		struct timespec ts, *timeout = NULL;
 		int touched = 0, i, r;
 
+		if (reload_caps) {
+			reload_caps = 0;
+			set_floors(boosted);
+		}
 		/* while a contact is down the boost waits for its release */
 		if (boosted && !held()) {
 			long long left = deadline - now_ms();

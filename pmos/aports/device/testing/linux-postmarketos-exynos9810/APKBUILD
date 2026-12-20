@@ -27,7 +27,7 @@
 maintainer="dixonSolutions <203963471+dixonSolutions@users.noreply.github.com>"
 pkgname=linux-postmarketos-exynos9810
 pkgver=7.3.0_git20261021
-pkgrel=39
+pkgrel=40
 _commit="7ebdcc3552362021d011753f1061ede9695302c7"
 # torvalds/linux commit that gtactive3.patch applies to; base + patch
 # is the tree of _commit in the gtactive3-mainline kernel (scripts/pmos-export)
@@ -104,6 +104,10 @@ source="
 	t575-r36-transition.patch
 	t575-r38-power.patch
 	t575-r39-power.patch
+	t575-r40-ppmu.patch
+	t575-r40-bts-bw.patch
+	t575-r40-mem-devfreq.patch
+	t575-r40-runtime-pm.patch
 	$_config
 	"
 builddir="$srcdir/linux-$_base"
@@ -180,5 +184,9 @@ eb41cd26046a614b892ea60824a5bb332f3b60473fc806645abcc0a175e672a85c89873a9307498b
 4df5110645357c395412a96f589470a6a4c5941b137b851571e9f34519c47cbd038878abc7c4fc88ecf6a2cc2d04567b140dcd1cc2c280f8897fc0d2e0b8ab98  t575-r36-transition.patch
 dd3dccb0ce6037d0516b6634584505b865eea86071ce37ee2e25274bcd789e5dcc2a8f28df1a1f20dd9323b09febafb265b164e32b13108fd6c5dd6ae7b394a8  t575-r38-power.patch
 8ceccdc7bb81e0bd9fe1e64e84d47e08437e17f9e2d78fc288653311f34923ed690a4c9e352d3cfd8f39686a5686d8736ebe71dbc18f69e509203cb434c235e3  t575-r39-power.patch
+2ec019ae2df669bcd29eea8a818727b01eba6bd69a78ef2d1f98a951b8699fed00d0a9e9d90825ebbb466b1ad6414a673cd80a4867f01f4dd9526d67db8b600f  t575-r40-ppmu.patch
+bad9577edd2f7ba908a71e0cb278cab465f27a777c3a776f5cb0d56ed48e7bbcc6d4c1217a4ea7560ee4877dd0e831432904cb4077272ee163b84397f8e847d2  t575-r40-bts-bw.patch
+11d0eebe795d66d46b5721c5af5156c51b4677e7a3f6ca6ddbd28a606beaf105094fd4a061df107128caf48fc060dd7ccc3a3f3a7ee064b3c6cbf8da32e74125  t575-r40-mem-devfreq.patch
+2be89f3c3fc8b6d8ab3e2ff0415ed64ea4c227554c0485d72408ebf192f9130e07f961dab6d8da9b205322b63cefaf4ad05e6681d6ef09532fbd4f86394dda67  t575-r40-runtime-pm.patch
 df0a04b5964f09001732576dad68e55664bbf20a74ed2c2b60c4917caf1303e10369ff68f5f7a9a2f3a6c25b8baf158a4ae57c909311508d7c8494d5cc084e0a  config-postmarketos-exynos9810.aarch64
 "

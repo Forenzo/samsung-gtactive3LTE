@@ -1,0 +1,208 @@
+diff --git a/drivers/media/platform/samsung/exynos9810-csis/exynos9810-csis.c b/drivers/media/platform/samsung/exynos9810-csis/exynos9810-csis.c
+index b4178d31c..b83c50458 100644
+--- a/drivers/media/platform/samsung/exynos9810-csis/exynos9810-csis.c
++++ b/drivers/media/platform/samsung/exynos9810-csis/exynos9810-csis.c
+@@ -1609,6 +1609,29 @@ static int csis_register_video(struct csis_device *csis)
+ 	return ret;
+ }
+ 
++static bool csis_pm_autosuspend;
++module_param(csis_pm_autosuspend, bool, 0444);
++MODULE_PARM_DESC(csis_pm_autosuspend,
++		 "Enable experimental CSIS runtime PM autosuspend (default: false)");
++
++static int csis_runtime_suspend(struct device *dev)
++{
++	struct csis_device *csis = dev_get_drvdata(dev);
++
++	if (vb2_is_streaming(&csis->queue))
++		return -EBUSY;
++	return 0;
++}
++
++static int csis_runtime_resume(struct device *dev)
++{
++	return 0;
++}
++
++static const struct dev_pm_ops csis_pm_ops = {
++	SET_RUNTIME_PM_OPS(csis_runtime_suspend, csis_runtime_resume, NULL)
++};
++
+ static int csis_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1698,6 +1721,10 @@ static int csis_probe(struct platform_device *pdev)
+ 	ret = devm_pm_runtime_enable(dev);
+ 	if (ret)
+ 		return ret;
++	if (csis_pm_autosuspend) {
++		pm_runtime_set_autosuspend_delay(dev, 500);
++		pm_runtime_use_autosuspend(dev);
++	}
+ 
+ 	/* default format: the sensor's usual binned mode */
+ 	csis->pix.width = 2048;
+@@ -1705,7 +1732,11 @@ static int csis_probe(struct platform_device *pdev)
+ 	csis->fmt = csis_default_format();
+ 	csis_fill_pix(&csis->pix, csis->fmt);
+ 
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret)
++		return ret;
+ 	dev_info(dev, "CSIS version %08x\n", readl(csis->regs + CSIS_VERSION));
++	pm_runtime_put_autosuspend(dev);
+ 	if (cdma_init)
+ 		csis_cdma_init(csis);
+ 
+@@ -1781,6 +1812,7 @@ static struct platform_driver csis_driver = {
+ 		.dev_groups = csis_groups,
+ 		.name		= CSIS_DRV_NAME,
+ 		.of_match_table	= csis_of_match,
++		.pm		= &csis_pm_ops,
+ 	},
+ };
+ module_platform_driver(csis_driver);
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index 26eec15c2..bae6a374d 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -2307,6 +2307,10 @@ static int e9810_misc = -1;
+ module_param(e9810_misc, int, 0644);
+ static int e9810_clkstop = -1;
+ module_param(e9810_clkstop, int, 0644);
++static bool e9810_rpm_hibern8;
++module_param(e9810_rpm_hibern8, bool, 0444);
++MODULE_PARM_DESC(e9810_rpm_hibern8,
++		 "Opt in to UFS_PM_LVL_3 Hibern8 runtime PM on Exynos 9810 (default: false)");
+ 
+ static int exynos9810_ufs_drv_init(struct exynos_ufs *ufs)
+ {
+@@ -2320,6 +2324,8 @@ static int exynos9810_ufs_drv_init(struct exynos_ufs *ufs)
+ 	 * has never been tested with.
+ 	 */
+ 	ufs->hba->spm_lvl = UFS_PM_LVL_5;
++	if (e9810_rpm_hibern8)
++		ufs->hba->rpm_lvl = UFS_PM_LVL_3;
+ 
+ 	return 0;
+ }
+diff --git a/sound/soc/samsung/exynos9810-abox.c b/sound/soc/samsung/exynos9810-abox.c
+index 7a40d3210..a16ddac79 100644
+--- a/sound/soc/samsung/exynos9810-abox.c
++++ b/sound/soc/samsung/exynos9810-abox.c
+@@ -53,6 +53,7 @@
+ #include <linux/of.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ 
+ #include <sound/pcm.h>
+@@ -475,6 +476,11 @@ static const struct snd_pcm_hardware abox_pcm_hw = {
+ 	.periods_max = 64,
+ };
+ 
++static bool abox_runtime_pm;
++module_param(abox_runtime_pm, bool, 0444);
++MODULE_PARM_DESC(abox_runtime_pm,
++		 "Enable experimental A-Box idle clock gating via runtime PM (default: false)");
++
+ static int abox_pcm_open(struct snd_soc_component *component,
+ 			 struct snd_pcm_substream *substream)
+ {
+@@ -486,22 +492,33 @@ static int abox_pcm_open(struct snd_soc_component *component,
+ 	if (dma->substream)
+ 		return -EBUSY;
+ 
++	if (abox_runtime_pm) {
++		ret = pm_runtime_resume_and_get(abox->dev);
++		if (ret)
++			return ret;
++	}
++
+ 	snd_soc_set_runtime_hwparams(substream, &abox_pcm_hw);
+ 	ret = snd_pcm_hw_constraint_step(runtime, 0,
+ 					 SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 16);
+ 	if (ret)
+-		return ret;
++		goto err_pm;
+ 	ret = snd_pcm_hw_constraint_step(runtime, 0,
+ 					 SNDRV_PCM_HW_PARAM_BUFFER_BYTES, 16);
+ 	if (ret)
+-		return ret;
++		goto err_pm;
+ 	ret = snd_pcm_hw_constraint_integer(runtime,
+ 					    SNDRV_PCM_HW_PARAM_PERIODS);
+ 	if (ret < 0)
+-		return ret;
++		goto err_pm;
+ 
+ 	dma->substream = substream;
+ 	return 0;
++
++err_pm:
++	if (abox_runtime_pm)
++		pm_runtime_put_autosuspend(abox->dev);
++	return ret;
+ }
+ 
+ static int abox_pcm_close(struct snd_soc_component *component,
+@@ -512,6 +529,8 @@ static int abox_pcm_close(struct snd_soc_component *component,
+ 
+ 	hrtimer_cancel(&dma->timer);
+ 	dma->substream = NULL;
++	if (abox_runtime_pm)
++		pm_runtime_put_autosuspend(abox->dev);
+ 	return 0;
+ }
+ 
+@@ -1192,10 +1211,40 @@ static int abox_probe(struct platform_device *pdev)
+ 			      HRTIMER_MODE_REL_SOFT);
+ 	}
+ 
++	if (abox_runtime_pm) {
++		pm_runtime_set_active(dev);
++		pm_runtime_set_autosuspend_delay(dev, 500);
++		pm_runtime_use_autosuspend(dev);
++		devm_pm_runtime_enable(dev);
++	}
++
+ 	return devm_snd_soc_register_component(dev, &abox_component, abox_dais,
+ 					       ARRAY_SIZE(abox_dais));
+ }
+ 
++static int abox_runtime_suspend(struct device *dev)
++{
++	struct abox *abox = dev_get_drvdata(dev);
++
++	if (!abox_runtime_pm)
++		return 0;
++	clk_bulk_disable_unprepare(abox->num_clks, abox->clks);
++	return 0;
++}
++
++static int abox_runtime_resume(struct device *dev)
++{
++	struct abox *abox = dev_get_drvdata(dev);
++
++	if (!abox_runtime_pm)
++		return 0;
++	return clk_bulk_prepare_enable(abox->num_clks, abox->clks);
++}
++
++static const struct dev_pm_ops abox_pm_ops = {
++	SET_RUNTIME_PM_OPS(abox_runtime_suspend, abox_runtime_resume, NULL)
++};
++
+ static const struct of_device_id abox_of_match[] = {
+ 	{ .compatible = "samsung,exynos9810-abox" },
+ 	{ }
+@@ -1207,6 +1256,7 @@ static struct platform_driver abox_driver = {
+ 		.name = "exynos9810-abox",
+ 		.of_match_table = abox_of_match,
+ 		.dev_groups = abox_groups,
++		.pm = &abox_pm_ops,
+ 	},
+ 	.probe = abox_probe,
+ };
