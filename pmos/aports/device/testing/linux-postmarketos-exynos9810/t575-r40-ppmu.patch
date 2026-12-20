@@ -1,0 +1,674 @@
+diff --git a/Documentation/devicetree/bindings/devfreq/event/samsung,exynos-ppmu.yaml b/Documentation/devicetree/bindings/devfreq/event/samsung,exynos-ppmu.yaml
+index a3f0cd508..d1c74f082 100644
+--- a/Documentation/devicetree/bindings/devfreq/event/samsung,exynos-ppmu.yaml
++++ b/Documentation/devicetree/bindings/devfreq/event/samsung,exynos-ppmu.yaml
+@@ -25,6 +25,13 @@ properties:
+     enum:
+       - samsung,exynos-ppmu
+       - samsung,exynos-ppmu-v2
++      - samsung,exynos9810-ppmu
++
++  samsung,ppmu-qch-disable:
++    type: boolean
++    description: |
++      Set PMNC bit 24 to disable Q-channel gating while sampling on
++      Exynos 9810 PPMU instances (matches vendor BIT_REGVALUE).
+ 
+   clock-names:
+     items:
+diff --git a/drivers/devfreq/event/exynos-ppmu.c b/drivers/devfreq/event/exynos-ppmu.c
+index 88cd4dfe8..3ae641a9e 100644
+--- a/drivers/devfreq/event/exynos-ppmu.c
++++ b/drivers/devfreq/event/exynos-ppmu.c
+@@ -19,11 +19,13 @@
+ #include <linux/suspend.h>
+ #include <linux/devfreq-event.h>
+ 
++#include <soc/samsung/exynos9810-ppmu-calc.h>
+ #include "exynos-ppmu.h"
+ 
+ enum exynos_ppmu_type {
+ 	EXYNOS_TYPE_PPMU,
+ 	EXYNOS_TYPE_PPMU_V2,
++	EXYNOS_TYPE_PPMU_EXYNOS9810,
+ };
+ 
+ struct exynos_ppmu_data {
+@@ -40,6 +42,9 @@ struct exynos_ppmu {
+ 
+ 	struct exynos_ppmu_data ppmu;
+ 	enum exynos_ppmu_type ppmu_type;
++	bool qch_disable;
++	bool active;
++	u32 enabled_mask;
+ };
+ 
+ #define PPMU_EVENT(name)			\
+@@ -104,6 +109,25 @@ static struct __exynos_ppmu_events {
+ 	PPMU_EVENT(dmc0-1),
+ 	PPMU_EVENT(dmc1-0),
+ 	PPMU_EVENT(dmc1-1),
++
++	/* For Exynos9810 SoC (proven block names from cmucal-qch.c) */
++	PPMU_EVENT(mif0),
++	PPMU_EVENT(mif1),
++	PPMU_EVENT(mif2),
++	PPMU_EVENT(mif3),
++	PPMU_EVENT(dpu0),
++	PPMU_EVENT(dpu1),
++	PPMU_EVENT(dpu2),
++	PPMU_EVENT(g3d0),
++	PPMU_EVENT(g3d1),
++	PPMU_EVENT(g3d2),
++	PPMU_EVENT(g3d3),
++	PPMU_EVENT(cpucl0),
++	PPMU_EVENT(cpucl1),
++	PPMU_EVENT(fsys0),
++	PPMU_EVENT(fsys1),
++	PPMU_EVENT(aud),
++	PPMU_EVENT(cci),
+ };
+ 
+ static int __exynos_ppmu_find_ppmu_id(const char *edev_name)
+@@ -407,15 +431,136 @@ static int exynos_ppmu_v2_set_event(struct devfreq_event_dev *edev)
+ 	pmnc |= (PPMU_ENABLE << PPMU_PMNC_ENABLE_SHIFT);
+ 	pmnc |= (PPMU_ENABLE << PPMU_PMNC_COUNTER_RESET_SHIFT);
+ 	pmnc |= (PPMU_ENABLE << PPMU_PMNC_CC_RESET_SHIFT);
+-	pmnc |= (PPMU_V2_MODE_MANUAL << PPMU_V2_PMNC_START_MODE_SHIFT);
++	if (info->ppmu_type == EXYNOS_TYPE_PPMU_EXYNOS9810) {
++		pmnc |= (PPMU_V2_MODE_AUTO << PPMU_V2_PMNC_START_MODE_SHIFT);
++		if (info->qch_disable)
++			pmnc |= PPMU_V2_PMNC_QCH_DIS_MASK;
++		ret = regmap_write(info->regmap, PPMU_V2_FLAG,
++				   PPMU_CCNT_MASK | (PPMU_ENABLE << id));
++		if (ret < 0)
++			return ret;
++	} else {
++		pmnc |= (PPMU_V2_MODE_MANUAL << PPMU_V2_PMNC_START_MODE_SHIFT);
++	}
+ 
+ 	ret = regmap_write(info->regmap, PPMU_V2_PMNC, pmnc);
+ 	if (ret < 0)
+ 		return ret;
+ 
++	info->enabled_mask |= BIT(id);
++	info->active = true;
+ 	return 0;
+ }
+ 
++static int exynos_ppmu_e9810_read_40bit(struct regmap *regmap,
++					unsigned int hi_reg,
++					unsigned int lo_reg, u64 *out)
++{
++	unsigned int hi1, lo, hi2, tries;
++	int ret;
++
++	for (tries = 0; tries < EXYNOS9810_PPMU_MAX_READ_RETRIES; tries++) {
++		ret = regmap_read(regmap, hi_reg, &hi1);
++		if (ret < 0)
++			return ret;
++		ret = regmap_read(regmap, lo_reg, &lo);
++		if (ret < 0)
++			return ret;
++		ret = regmap_read(regmap, hi_reg, &hi2);
++		if (ret < 0)
++			return ret;
++		if (exynos9810_ppmu_snapshot_consistent(hi1, hi2)) {
++			*out = exynos9810_ppmu_combine_40(hi1, lo);
++			return 0;
++		}
++	}
++	return -EAGAIN;
++}
++
++static int exynos_ppmu_e9810_get_event(struct devfreq_event_dev *edev,
++				       struct devfreq_event_data *edata)
++{
++	static const unsigned int hi_regs[PPMU_PMNCNT_MAX] = {
++		PPMU_V2_PMCNT0_HIGH, PPMU_V2_PMCNT1_HIGH,
++		PPMU_V2_PMCNT2_HIGH, PPMU_V2_PMCNT3_HIGH,
++	};
++	static const unsigned int lo_regs[PPMU_PMNCNT_MAX] = {
++		PPMU_V2_PMCNT0, PPMU_V2_PMCNT1,
++		PPMU_V2_PMCNT2, PPMU_V2_PMCNT3_LOW,
++	};
++	struct exynos_ppmu *info = devfreq_event_get_drvdata(edev);
++	int id = exynos_ppmu_find_ppmu_id(edev);
++	unsigned int pmnc, flag = 0, cntenc;
++	u64 raw_total = 0, raw_load = 0, total_val = 0, load_val = 0;
++	bool ovf_cc, ovf_cnt;
++	int ret;
++
++	if (id < 0 || id >= PPMU_PMNCNT_MAX)
++		return -EINVAL;
++
++	/* Freeze snapshot by halting PMU counting before reading 40-bit pairs. */
++	ret = regmap_read(info->regmap, PPMU_V2_PMNC, &pmnc);
++	if (ret < 0)
++		return ret;
++	ret = regmap_write(info->regmap, PPMU_V2_PMNC,
++			   pmnc & ~PPMU_PMNC_ENABLE_MASK);
++	if (ret < 0)
++		return ret;
++
++	ret = regmap_read(info->regmap, PPMU_V2_FLAG, &flag);
++	if (ret < 0)
++		return ret;
++
++	ret = exynos_ppmu_e9810_read_40bit(info->regmap, PPMU_V2_CCNT_HIGH,
++					   PPMU_V2_CCNT, &raw_total);
++	if (ret < 0)
++		return ret;
++
++	ret = exynos_ppmu_e9810_read_40bit(info->regmap, hi_regs[id],
++					   lo_regs[id], &raw_load);
++	if (ret < 0)
++		return ret;
++
++	ovf_cc = !!(flag & PPMU_CCNT_MASK);
++	ovf_cnt = !!(flag & BIT(id));
++	if (!exynos9810_ppmu_validate_sample(raw_total, EXYNOS9810_PPMU_BITS_40,
++					     ovf_cc, &total_val) ||
++	    !exynos9810_ppmu_validate_sample(raw_load, EXYNOS9810_PPMU_BITS_40,
++					     ovf_cnt, &load_val)) {
++		dev_dbg(&edev->dev, "overflow flag 0x%x on %s (saturating)\n",
++			flag, edev->desc->name);
++	}
++	edata->total_count = total_val;
++	edata->load_count = load_val;
++
++	/* Clear latched overflow flags for the sampled counters. */
++	if (flag & (PPMU_CCNT_MASK | BIT(id))) {
++		ret = regmap_write(info->regmap, PPMU_V2_FLAG,
++				   flag & (PPMU_CCNT_MASK | BIT(id)));
++		if (ret < 0)
++			return ret;
++	}
++
++	ret = regmap_read(info->regmap, PPMU_V2_CNTENC, &cntenc);
++	if (ret < 0)
++		return ret;
++	ret = regmap_write(info->regmap, PPMU_V2_CNTENC,
++			   cntenc | PPMU_CCNT_MASK | (PPMU_ENABLE << id));
++	if (ret < 0)
++		return ret;
++
++	info->enabled_mask &= ~BIT(id);
++	if (!info->enabled_mask)
++		info->active = false;
++	return 0;
++}
++
++static const struct devfreq_event_ops exynos_ppmu_e9810_ops = {
++	.disable = exynos_ppmu_v2_disable,
++	.set_event = exynos_ppmu_v2_set_event,
++	.get_event = exynos_ppmu_e9810_get_event,
++};
++
+ static int exynos_ppmu_v2_get_event(struct devfreq_event_dev *edev,
+ 				    struct devfreq_event_data *edata)
+ {
+@@ -470,7 +615,7 @@ static int exynos_ppmu_v2_get_event(struct devfreq_event_dev *edev,
+ 	/* Disable all counters */
+ 	ret = regmap_read(info->regmap, PPMU_V2_CNTENC, &cntenc);
+ 	if (ret < 0)
+-		return 0;
++		return ret;
+ 
+ 	cntenc |= (PPMU_CCNT_MASK | (PPMU_ENABLE << id));
+ 	ret = regmap_write(info->regmap, PPMU_V2_CNTENC, cntenc);
+@@ -495,6 +640,9 @@ static const struct of_device_id exynos_ppmu_id_match[] = {
+ 	}, {
+ 		.compatible = "samsung,exynos-ppmu-v2",
+ 		.data = (void *)EXYNOS_TYPE_PPMU_V2,
++	}, {
++		.compatible = "samsung,exynos9810-ppmu",
++		.data = (void *)EXYNOS_TYPE_PPMU_EXYNOS9810,
+ 	},
+ 	{ /* sentinel */ },
+ };
+@@ -550,6 +698,9 @@ static int of_get_devfreq_events(struct device_node *np,
+ 		case EXYNOS_TYPE_PPMU_V2:
+ 			desc[j].ops = &exynos_ppmu_v2_ops;
+ 			break;
++		case EXYNOS_TYPE_PPMU_EXYNOS9810:
++			desc[j].ops = &exynos_ppmu_e9810_ops;
++			break;
+ 		}
+ 
+ 		desc[j].driver_data = info;
+@@ -562,7 +713,11 @@ static int of_get_devfreq_events(struct device_node *np,
+ 			 * Check if the data type has been defined in DT,
+ 			 * use default if not.
+ 			 */
+-			if (info->ppmu_type == EXYNOS_TYPE_PPMU_V2) {
++			if (info->ppmu_type == EXYNOS_TYPE_PPMU_EXYNOS9810) {
++				/* Avoid upstream 0x4|0x5==0x5 write-only bug. */
++				desc[j].event_type =
++					exynos9810_ppmu_default_event_type(ppmu_events[i].id);
++			} else if (info->ppmu_type == EXYNOS_TYPE_PPMU_V2) {
+ 				/* Not all registers take the same value for
+ 				 * read+write data count.
+ 				 */
+@@ -586,6 +741,7 @@ static int of_get_devfreq_events(struct device_node *np,
+ 
+ 		j++;
+ 	}
++	info->num_events = j;
+ 	info->desc = desc;
+ 
+ 	of_node_put(events_np);
+@@ -593,15 +749,14 @@ static int of_get_devfreq_events(struct device_node *np,
+ 	return 0;
+ }
+ 
+-static struct regmap_config exynos_ppmu_regmap_config = {
+-	.reg_bits = 32,
+-	.val_bits = 32,
+-	.reg_stride = 4,
+-};
+-
+ static int exynos_ppmu_parse_dt(struct platform_device *pdev,
+ 				struct exynos_ppmu *info)
+ {
++	struct regmap_config regmap_cfg = {
++		.reg_bits = 32,
++		.val_bits = 32,
++		.reg_stride = 4,
++	};
+ 	struct device *dev = info->dev;
+ 	struct device_node *np = dev->of_node;
+ 	struct resource *res;
+@@ -618,19 +773,19 @@ static int exynos_ppmu_parse_dt(struct platform_device *pdev,
+ 	if (IS_ERR(base))
+ 		return PTR_ERR(base);
+ 
+-	exynos_ppmu_regmap_config.max_register = resource_size(res) - 4;
+-	info->regmap = devm_regmap_init_mmio(dev, base,
+-					&exynos_ppmu_regmap_config);
++	regmap_cfg.max_register = resource_size(res) - 4;
++	info->regmap = devm_regmap_init_mmio(dev, base, &regmap_cfg);
+ 	if (IS_ERR(info->regmap)) {
+ 		dev_err(dev, "failed to initialize regmap\n");
+ 		return PTR_ERR(info->regmap);
+ 	}
+ 
+-	info->ppmu.clk = devm_clk_get(dev, "ppmu");
+-	if (IS_ERR(info->ppmu.clk)) {
+-		info->ppmu.clk = NULL;
+-		dev_warn(dev, "cannot get PPMU clock\n");
+-	}
++	info->ppmu.clk = devm_clk_get_optional(dev, "ppmu");
++	if (IS_ERR(info->ppmu.clk))
++		return dev_err_probe(dev, PTR_ERR(info->ppmu.clk),
++				     "cannot get PPMU clock\n");
++	info->qch_disable = of_property_read_bool(np,
++						  "samsung,ppmu-qch-disable");
+ 
+ 	ret = of_get_devfreq_events(np, info);
+ 	if (ret < 0) {
+@@ -699,12 +854,49 @@ static void exynos_ppmu_remove(struct platform_device *pdev)
+ 	clk_disable_unprepare(info->ppmu.clk);
+ }
+ 
++static int exynos_ppmu_suspend(struct device *dev)
++{
++	struct exynos_ppmu *info = dev_get_drvdata(dev);
++
++	if (info->ppmu_type == EXYNOS_TYPE_PPMU_EXYNOS9810 && info->active) {
++		unsigned int pmnc;
++
++		if (!regmap_read(info->regmap, PPMU_V2_PMNC, &pmnc))
++			regmap_write(info->regmap, PPMU_V2_PMNC,
++				     pmnc & ~PPMU_PMNC_ENABLE_MASK);
++	}
++	clk_disable_unprepare(info->ppmu.clk);
++	return 0;
++}
++
++static int exynos_ppmu_resume(struct device *dev)
++{
++	struct exynos_ppmu *info = dev_get_drvdata(dev);
++	int ret;
++
++	ret = clk_prepare_enable(info->ppmu.clk);
++	if (ret)
++		return ret;
++	if (info->ppmu_type == EXYNOS_TYPE_PPMU_EXYNOS9810 && info->active) {
++		unsigned int pmnc;
++
++		if (!regmap_read(info->regmap, PPMU_V2_PMNC, &pmnc))
++			regmap_write(info->regmap, PPMU_V2_PMNC,
++				     pmnc | PPMU_PMNC_ENABLE_MASK);
++	}
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(exynos_ppmu_pm_ops,
++				exynos_ppmu_suspend, exynos_ppmu_resume);
++
+ static struct platform_driver exynos_ppmu_driver = {
+ 	.probe	= exynos_ppmu_probe,
+ 	.remove = exynos_ppmu_remove,
+ 	.driver = {
+ 		.name	= "exynos-ppmu",
+ 		.of_match_table = exynos_ppmu_id_match,
++		.pm	= pm_sleep_ptr(&exynos_ppmu_pm_ops),
+ 	},
+ };
+ module_platform_driver(exynos_ppmu_driver);
+diff --git a/drivers/devfreq/event/exynos-ppmu.h b/drivers/devfreq/event/exynos-ppmu.h
+index 97f667d0c..8dd8701e3 100644
+--- a/drivers/devfreq/event/exynos-ppmu.h
++++ b/drivers/devfreq/event/exynos-ppmu.h
+@@ -100,6 +100,8 @@ enum ppmu_v2_mode {
+ };
+ 
+ enum ppmu_v2_event_type {
++	PPMU_V2_RD_ACTIVATED	= 0x0,
++	PPMU_V2_WR_ACTIVATED	= 0x1,
+ 	PPMU_V2_RO_DATA_CNT	= 0x4,
+ 	PPMU_V2_WO_DATA_CNT	= 0x5,
+ 
+@@ -122,6 +124,11 @@ enum ppmu_V2_reg {
+ 	PPMU_V2_PMCNT2		= 0x3c,
+ 	PPMU_V2_PMCNT3_LOW	= 0x40,
+ 	PPMU_V2_PMCNT3_HIGH	= 0x44,
++	/* Extended 40-bit high words (Samsung Exynos 9810 exynos_ppmu.c) */
++	PPMU_V2_PMCNT0_HIGH	= 0x4c,
++	PPMU_V2_PMCNT1_HIGH	= 0x50,
++	PPMU_V2_PMCNT2_HIGH	= 0x54,
++	PPMU_V2_CCNT_HIGH	= 0x58,
+ 
+ 	/* Bus Event Generator */
+ 	PPMU_V2_CIG_CFG0		= 0x1c,
+@@ -142,6 +149,7 @@ enum ppmu_V2_reg {
+ };
+ 
+ /* PMNC register */
++#define PPMU_V2_PMNC_QCH_DIS_MASK	BIT(24)
+ #define PPMU_V2_PMNC_START_MODE_SHIFT	20
+ #define PPMU_V2_PMNC_START_MODE_MASK	(0x3 << PPMU_V2_PMNC_START_MODE_SHIFT)
+ 
+diff --git a/include/soc/samsung/exynos9810-ppmu-calc.h b/include/soc/samsung/exynos9810-ppmu-calc.h
+new file mode 100644
+index 000000000..81899afd8
+--- /dev/null
++++ b/include/soc/samsung/exynos9810-ppmu-calc.h
+@@ -0,0 +1,276 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Exynos 9810 PPMU counter and bandwidth calculation helpers.
++ *
++ * Register layout and event codes are derived from Samsung's Exynos 9810
++ * reference kernel (LineageOS/android_kernel_samsung_exynos9810, branch
++ * lineage-20):
++ *   - drivers/devfreq/exynos/exynos_ppmu.c
++ *   - drivers/devfreq/exynos/exynos_ppmu.h
++ *   - include/soc/samsung/bts.h (BUS_WIDTH = 16)
++ *
++ * Pure inline helpers so both the kernel driver and host-side unit tests
++ * compile and validate the exact same arithmetic.
++ */
++#ifndef __SOC_SAMSUNG_EXYNOS9810_PPMU_CALC_H__
++#define __SOC_SAMSUNG_EXYNOS9810_PPMU_CALC_H__
++
++#ifdef __KERNEL__
++#include <linux/limits.h>
++#include <linux/math64.h>
++#include <linux/types.h>
++#else
++#include <limits.h>
++#include <stdbool.h>
++#include <stdint.h>
++typedef uint32_t u32;
++typedef uint64_t u64;
++#ifndef U64_MAX
++#define U64_MAX UINT64_MAX
++#endif
++static inline u64 exynos9810_div64_u64(u64 dividend, u64 divisor)
++{
++	return divisor ? (dividend / divisor) : 0;
++}
++#endif
++
++#define EXYNOS9810_PPMU_HIGH_MASK		0xffU
++#define EXYNOS9810_PPMU_BITS_32			32U
++#define EXYNOS9810_PPMU_BITS_40			40U
++#define EXYNOS9810_PPMU_MAX_READ_RETRIES	4U
++
++/* Proven from Samsung drivers/devfreq/exynos/exynos_ppmu.c */
++#define EXYNOS9810_PPMU_EVT_RD_ACTIVATED	0x0U
++#define EXYNOS9810_PPMU_EVT_WR_ACTIVATED	0x1U
++#define EXYNOS9810_PPMU_EVT_RD_DATA		0x4U
++#define EXYNOS9810_PPMU_EVT_WR_DATA		0x5U
++#define EXYNOS9810_PPMU_EVT3_RW_DATA		0x22U
++
++/* Proven from Samsung include/soc/samsung/bts.h */
++#define EXYNOS9810_BUS_WIDTH_BYTES		16U
++
++/*
++ * Return bitmask for a counter width in (0, 64]. Returns 0 for invalid widths.
++ */
++static inline u64 exynos9810_ppmu_mask(unsigned int width_bits)
++{
++	if (!width_bits || width_bits > 64U)
++		return 0;
++	if (width_bits == 64U)
++		return U64_MAX;
++	return (1ULL << width_bits) - 1ULL;
++}
++
++/*
++ * Combine an Exynos 9810 PPMU 40-bit counter (8-bit HIGH, 32-bit LOW).
++ */
++static inline u64 exynos9810_ppmu_combine_40(u32 hi, u32 lo)
++{
++	return ((u64)(hi & EXYNOS9810_PPMU_HIGH_MASK) << 32) | (u64)lo;
++}
++
++/*
++ * Verify a hi-lo-hi tear-free snapshot matched across the upper 8 bits.
++ */
++static inline bool exynos9810_ppmu_snapshot_consistent(u32 hi1, u32 hi2)
++{
++	return (hi1 & EXYNOS9810_PPMU_HIGH_MASK) ==
++	       (hi2 & EXYNOS9810_PPMU_HIGH_MASK);
++}
++
++/*
++ * Compute wrap-safe delta for a free-running counter of width_bits (e.g. 32 or 40).
++ * Sets *wrapped = true if cur < prev (single counter wrap detected).
++ * Returns 0 on invalid width.
++ */
++static inline u64 exynos9810_ppmu_delta(u64 cur, u64 prev,
++					unsigned int width_bits, bool *wrapped)
++{
++	u64 mask = exynos9810_ppmu_mask(width_bits);
++
++	if (wrapped)
++		*wrapped = false;
++	if (!mask)
++		return 0;
++
++	cur &= mask;
++	prev &= mask;
++
++	if (cur >= prev)
++		return cur - prev;
++
++	if (wrapped)
++		*wrapped = true;
++
++	return (mask - prev) + cur + 1ULL;
++}
++
++/*
++ * Sanitize an auto-reset/per-interval PPMU sample using the hardware overflow
++ * flag from PPMU_V2_FLAG. When overflow_flag is set, the counter lost at least
++ * one wrap and cannot be trusted as an exact count: callers get false back and
++ * *out is clamped to the counter maximum so governors stay conservative rather
++ * than misinterpreting a small wrapped value as low traffic.
++ */
++static inline bool exynos9810_ppmu_validate_sample(u64 raw,
++						   unsigned int width_bits,
++						   bool overflow_flag,
++						   u64 *out)
++{
++	u64 mask = exynos9810_ppmu_mask(width_bits);
++
++	if (!out || !mask)
++		return false;
++
++	if (overflow_flag) {
++		*out = mask;
++		return false;
++	}
++
++	*out = raw & mask;
++	return true;
++}
++
++/*
++ * Convert a byte count measured over elapsed_ns nanoseconds to KB/s (1000 B/s),
++ * matching the units used in Samsung's bts-exynos9810.c and devfreq formulas.
++ *
++ *   bw_kbps = bytes * 1,000,000 / elapsed_ns
++ *
++ * Uses quotient+remainder splitting to avoid intermediate 64-bit overflow and
++ * saturates at U64_MAX on extreme inputs. Returns 0 when elapsed_ns == 0.
++ */
++static inline u64 exynos9810_ppmu_bw_kbps(u64 bytes, u64 elapsed_ns)
++{
++	const u64 scale = 1000000ULL;
++	u64 q, r, part1, part2;
++
++	if (!elapsed_ns || !bytes)
++		return 0;
++
++#ifdef __KERNEL__
++	q = div64_u64_rem(bytes, elapsed_ns, &r);
++#else
++	q = bytes / elapsed_ns;
++	r = bytes % elapsed_ns;
++#endif
++	if (q > U64_MAX / scale)
++		return U64_MAX;
++	part1 = q * scale;
++
++	/*
++	 * Compute (r * scale) / elapsed_ns safely even if r * scale would overflow
++	 * u64 (possible when elapsed_ns > U64_MAX / 1,000,000 ~= 1.84e13 ns).
++	 */
++	if (r <= U64_MAX / scale) {
++#ifdef __KERNEL__
++		part2 = div64_u64(r * scale, elapsed_ns);
++#else
++		part2 = exynos9810_div64_u64(r * scale, elapsed_ns);
++#endif
++	} else {
++		/*
++		 * Split scale = 1000 * 1000:
++		 * r * 1000^2 / elapsed_ns ~= ((r / 1000) * 1000) / (elapsed_ns / 1000)
++		 */
++		u64 r_scaled = r / scale;
++		u64 e_scaled = elapsed_ns / scale;
++
++#ifdef __KERNEL__
++		part2 = e_scaled ? div64_u64(r_scaled * scale, e_scaled) : 0;
++#else
++		part2 = e_scaled ? exynos9810_div64_u64(r_scaled * scale, e_scaled) : 0;
++#endif
++	}
++
++	if (part1 > U64_MAX - part2)
++		return U64_MAX;
++	return part1 + part2;
++}
++
++/*
++ * Convert a raw PPMU data counter value into bytes using an explicit
++ * bytes-per-beat multiplier (0 is rejected as 0 bytes). Saturates at U64_MAX.
++ */
++static inline u64 exynos9810_ppmu_count_to_bytes(u64 count, u32 bytes_per_count)
++{
++	if (!count || !bytes_per_count)
++		return 0;
++	if (count > U64_MAX / bytes_per_count)
++		return U64_MAX;
++	return count * bytes_per_count;
++}
++
++/*
++ * Compute total read+write bandwidth in KB/s with saturation.
++ */
++static inline u64 exynos9810_ppmu_rw_bw_kbps(u64 rd_bytes, u64 wr_bytes,
++					     u64 elapsed_ns)
++{
++	u64 total = rd_bytes > U64_MAX - wr_bytes ? U64_MAX : (rd_bytes + wr_bytes);
++
++	return exynos9810_ppmu_bw_kbps(total, elapsed_ns);
++}
++
++/*
++ * Compute adjusted bus utilization percentage [0, 100], compatible with
++ * upstream drivers/devfreq/exynos-bus.c saturation ratio scaling.
++ * Returns 0 on invalid/zero total_count or saturation_ratio.
++ */
++static inline unsigned int exynos9810_ppmu_util_pct(u64 busy_count,
++						    u64 total_count,
++						    unsigned int sat_ratio)
++{
++	u64 adj_busy;
++
++	if (!total_count || !sat_ratio)
++		return 0;
++
++	/* Scale busy_count by 100 / sat_ratio, matching exynos-bus.c */
++	if (busy_count > U64_MAX / 100ULL)
++		adj_busy = U64_MAX / sat_ratio;
++	else
++#ifdef __KERNEL__
++		adj_busy = div64_u64(busy_count * 100ULL, sat_ratio);
++#else
++		adj_busy = exynos9810_div64_u64(busy_count * 100ULL, sat_ratio);
++#endif
++
++	if (adj_busy >= total_count)
++		return 100U;
++	if (adj_busy > U64_MAX / 100ULL)
++		return 100U;
++#ifdef __KERNEL__
++	return (unsigned int)div64_u64(adj_busy * 100ULL, total_count);
++#else
++	return (unsigned int)exynos9810_div64_u64(adj_busy * 100ULL, total_count);
++#endif
++}
++
++/*
++ * Resolve default event-data-type for Exynos 9810 PPMU counters.
++ * Fixes the upstream bug in drivers/devfreq/event/exynos-ppmu.c where
++ * (PPMU_V2_RO_DATA_CNT | PPMU_V2_WO_DATA_CNT) evaluated to (0x4 | 0x5) = 0x5
++ * (write-only data count).
++ *
++ * Counter 0..2 cannot encode read+write simultaneously in hardware; callers
++ * must specify explicit event-data-type in DT or use separate read/write
++ * counters. Counter 3 defaults to EVT3_RW_DATA (0x22).
++ */
++static inline int exynos9810_ppmu_default_event_type(unsigned int counter_id)
++{
++	switch (counter_id) {
++	case 0:
++		return (int)EXYNOS9810_PPMU_EVT_RD_DATA;
++	case 1:
++		return (int)EXYNOS9810_PPMU_EVT_WR_DATA;
++	case 2:
++		return (int)EXYNOS9810_PPMU_EVT_RD_DATA;
++	case 3:
++		return (int)EXYNOS9810_PPMU_EVT3_RW_DATA;
++	default:
++		return -1;
++	}
++}
++
++#endif /* __SOC_SAMSUNG_EXYNOS9810_PPMU_CALC_H__ */
