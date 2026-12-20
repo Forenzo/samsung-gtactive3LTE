@@ -119,4 +119,29 @@ pid=
 grep -q "policy0/scaling_min_freq: left at 300000" "$RUN/log" || fail "no 'left at' line for policy0"
 ok "SIGTERM restores our floors and leaves one someone else changed"
 
+# SIGUSR1 refreshes caps and an external min==max pin must not be clobbered on SIGTERM
+echo 208000 >"$P/policy0/scaling_min_freq"
+echo 1950000 >"$P/policy0/scaling_max_freq"
+echo 598000 >"$P/policy4/scaling_min_freq"
+echo 1000000 >"$P/policy4/scaling_max_freq"
+rm -f "$RUN/touch"
+mkfifo "$RUN/touch"
+"$RUN/input-boost" -t 300 -d "$RUN/touch" \
+	"$P/policy0:455000:832000" "$P/policy4:650000:1066000" >"$RUN/log2" 2>&1 &
+pid=$!
+expect "455000 650000" "second start resting floors"
+echo 500000 >"$P/policy4/scaling_max_freq"
+kill -USR1 "$pid"
+expect "455000 500000" "SIGUSR1 caps resting floor to updated max"
+ok "SIGUSR1 refreshes floors against updated scaling_max_freq"
+
+# Restore max, then simulate another manager pinning policy4 min == max
+echo 1261000 >"$P/policy4/scaling_max_freq"
+echo 1261000 >"$P/policy4/scaling_min_freq"
+kill -TERM "$pid"
+wait "$pid" || fail "exit status $? on second SIGTERM"
+pid=
+[ "$(floors)" = "208000 1261000" ] || fail "floors $(floors) after SIGTERM, expected 208000 1261000"
+ok "SIGTERM preserves external min==max pin"
+
 echo "all $pass passed"
