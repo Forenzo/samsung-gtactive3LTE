@@ -1,0 +1,162 @@
+# Dedicated Duranium NixOS N0/N1 ARM64 build workflow.
+# Runs manually via workflow_dispatch to avoid expensive full builds on minor commits.
+# Uses native ARM64 GitHub-hosted runners (ubuntu-24.04-arm), available for this
+# public repository. Fallback strategy if native ARM64 runners are unavailable:
+# switch runs-on to ubuntu-24.04, configure qemu-user-static/binfmt for aarch64,
+# or build with nixpkgs cross-compilation (`pkgsCross.aarch64-multiplatform`)
+# at significantly higher build duration.
+name: t575-nixos-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_rootfs_image:
+        description: "Build and upload compressed ext4 rootfs image"
+        required: false
+        type: boolean
+        default: true
+      push_cachix:
+        description: "Push built outputs to Cachix (requires CACHIX_AUTH_TOKEN & CACHIX_CACHE_NAME secrets)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: t575-nixos-build
+  cancel-in-progress: false
+
+jobs:
+  build-sm-t575:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      CACHIX_CACHE_NAME: ${{ secrets.CACHIX_CACHE_NAME }}
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on ARM64 runner
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "aarch64"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift
+          sudo docker system prune -af || true
+          df -h /
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Configure optional Cachix binary cache
+        if: ${{ inputs.push_cachix && env.CACHIX_CACHE_NAME != '' && env.CACHIX_AUTH_TOKEN != '' }}
+        uses: cachix/cachix-action@v15
+        with:
+          name: ${{ env.CACHIX_CACHE_NAME }}
+          authToken: ${{ env.CACHIX_AUTH_TOKEN }}
+
+      - name: Configure read-only Cachix substituter (when cache name set without token)
+        if: ${{ env.CACHIX_CACHE_NAME != '' && env.CACHIX_AUTH_TOKEN == '' }}
+        uses: cachix/cachix-action@v15
+        with:
+          name: ${{ env.CACHIX_CACHE_NAME }}
+
+      - name: Evaluate pinned configuration and record derivation paths
+        id: eval
+        run: |
+          set -euo pipefail
+          KERNEL_DRV=$(nix eval --raw .#packages.aarch64-linux.kernel-exynos9810.drvPath)
+          TOPLEVEL_DRV=$(nix eval --raw .#nixosConfigurations.sm-t575.config.system.build.toplevel.drvPath)
+          KERNEL_VER=$(nix eval --raw .#packages.aarch64-linux.kernel-exynos9810.version)
+          KERNEL_MODDIR=$(nix eval --raw .#packages.aarch64-linux.kernel-exynos9810.modDirVersion)
+          BASE_REV=$(nix eval --raw .#packages.aarch64-linux.kernel-exynos9810.baseRev)
+          echo "kernel_drv=${KERNEL_DRV}" >> "$GITHUB_OUTPUT"
+          echo "toplevel_drv=${TOPLEVEL_DRV}" >> "$GITHUB_OUTPUT"
+          echo "kernel_version=${KERNEL_VER}" >> "$GITHUB_OUTPUT"
+          echo "kernel_moddir=${KERNEL_MODDIR}" >> "$GITHUB_OUTPUT"
+          echo "kernel_base_rev=${BASE_REV}" >> "$GITHUB_OUTPUT"
+          test "$KERNEL_VER" = "$KERNEL_MODDIR"
+          echo "Kernel drvPath:   ${KERNEL_DRV}"
+          echo "Toplevel drvPath: ${TOPLEVEL_DRV}"
+          echo "Kernel version:   ${KERNEL_VER} (base ${BASE_REV})"
+
+      - name: Build kernel, modules, DTBs, system closure, initrd, and EFI bundle
+        id: build
+        run: |
+          set -euo pipefail
+          START=$(date +%s)
+          nix build --print-build-logs \
+            .#packages.aarch64-linux.kernel-exynos9810 \
+            .#packages.aarch64-linux.kernel-exynos9810-configfile \
+            .#packages.aarch64-linux.toplevel-sm-t575 \
+            .#packages.aarch64-linux.initrd-sm-t575 \
+            .#packages.aarch64-linux.efi-boot-bundle-sm-t575
+          END=$(date +%s)
+          echo "core_build_seconds=$((END - START))" >> "$GITHUB_OUTPUT"
+
+      - name: Build deployable ext4 rootfs image
+        id: image
+        if: ${{ inputs.build_rootfs_image }}
+        run: |
+          set -euo pipefail
+          START=$(date +%s)
+          nix build --print-build-logs -o result-rootfs .#packages.aarch64-linux.rootfs-sm-t575-ext4
+          END=$(date +%s)
+          echo "image_build_seconds=$((END - START))" >> "$GITHUB_OUTPUT"
+
+      - name: Package compressed artifacts, checksums, and build manifest
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+
+          # EFI boot bundle (Image + DTB + initrd + separate experimental entry)
+          EFI_OUT=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.efi-boot-bundle-sm-t575)
+          tar -C "$EFI_OUT" -cf - . | zstd -T0 -9 -o artifacts/duranium-nixos-n1-sm-t575-efi-bundle.tar.zst
+
+          # Kernel image, modules, DTBs, and configfile (independent artifact)
+          KERNEL_OUT=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.kernel-exynos9810)
+          cp "$KERNEL_OUT/Image" artifacts/Image-exynos9810
+          cp "$KERNEL_OUT/dtbs/exynos/exynos9810-gtactive3.dtb" artifacts/exynos9810-gtactive3.dtb
+          cp "$KERNEL_OUT/dtbs/exynos/exynos9810-gtactive3wifi.dtb" artifacts/exynos9810-gtactive3wifi.dtb
+          if [ -d "$KERNEL_OUT/lib/modules" ]; then
+            tar -C "$KERNEL_OUT" -cf - lib/modules | zstd -T0 -9 -o artifacts/modules-exynos9810.tar.zst
+          fi
+
+          # Optional compressed ext4 rootfs image
+          if [ -e result-rootfs ]; then
+            zstd -T0 -9 -c result-rootfs > artifacts/duranium-nixos-n1-sm-t575-rootfs-ext4.img.zst
+          fi
+
+          # Build manifest (no secrets, no hardware boot claims)
+          {
+            echo "git_sha=$(git rev-parse HEAD)"
+            echo "git_ref=${GITHUB_REF_NAME}"
+            echo "runner_arch=$(uname -m)"
+            echo "kernel_version=${{ steps.eval.outputs.kernel_version }}"
+            echo "kernel_moddir=${{ steps.eval.outputs.kernel_moddir }}"
+            echo "kernel_base_rev=${{ steps.eval.outputs.kernel_base_rev }}"
+            echo "kernel_drv=${{ steps.eval.outputs.kernel_drv }}"
+            echo "toplevel_drv=${{ steps.eval.outputs.toplevel_drv }}"
+            echo "core_build_seconds=${{ steps.build.outputs.core_build_seconds }}"
+            echo "image_build_seconds=${{ steps.image.outputs.image_build_seconds || 'skipped' }}"
+            echo "hardware_boot_verified=false"
+            echo "artifact_sizes_bytes:"
+            ls -l artifacts/ | tail -n +2
+          } > artifacts/BUILD-MANIFEST.txt
+
+          (
+            cd artifacts
+            sha256sum * | grep -v '^.* SHA256SUMS$' > SHA256SUMS
+          )
+          cat artifacts/BUILD-MANIFEST.txt
+          cat artifacts/SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: duranium-nixos-n1-sm-t575-${{ github.run_id }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14

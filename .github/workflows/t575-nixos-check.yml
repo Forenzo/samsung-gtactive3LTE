@@ -1,0 +1,64 @@
+# Lightweight NixOS configuration validation on PRs and pushes touching Nix files.
+# Does NOT run expensive full ARM64 kernel or rootfs image builds.
+name: t575-nixos-check
+
+on:
+  pull_request:
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
+      - ".github/workflows/t575-nixos-*.yml"
+      - "pmos/aports/device/testing/linux-postmarketos-exynos9810/**"
+  push:
+    branches:
+      - "work/duranium-nixos"
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
+      - ".github/workflows/t575-nixos-*.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: t575-nixos-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  eval-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Validate flake schema and pure evaluation (no build)
+        run: |
+          set -euo pipefail
+          nix flake show --no-write-lock-file
+          KERNEL_DRV_1=$(nix eval --raw .#packages.aarch64-linux.kernel-exynos9810.drvPath)
+          TOPLEVEL_DRV=$(nix eval --raw .#nixosConfigurations.sm-t575.config.system.build.toplevel.drvPath)
+          KERNEL_VER=$(nix eval --raw .#nixosConfigurations.sm-t575.config.boot.kernelPackages.kernel.version)
+          MODDIR=$(nix eval --raw .#nixosConfigurations.sm-t575.config.boot.kernelPackages.kernel.modDirVersion)
+          DTB=$(nix eval --raw .#nixosConfigurations.sm-t575.config.hardware.deviceTree.name)
+          ROOT_FS=$(nix eval --raw .#nixosConfigurations.sm-t575.config.fileSystems."/".fsType)
+          ROOT_DEV=$(nix eval --raw .#nixosConfigurations.sm-t575.config.fileSystems."/".device)
+          echo "kernel drv:   ${KERNEL_DRV_1}"
+          echo "toplevel drv: ${TOPLEVEL_DRV}"
+          echo "kernel ver:   ${KERNEL_VER} (modDirVersion=${MODDIR})"
+          echo "dtb:          ${DTB}"
+          echo "rootfs:       ${ROOT_FS} @ ${ROOT_DEV}"
+          test "$KERNEL_VER" = "$MODDIR"
+          test "$DTB" = "exynos/exynos9810-gtactive3.dtb"
+          test "$ROOT_FS" = "ext4"
+          test "$ROOT_DEV" = "/dev/disk/by-label/nixos-t575"
+          # Also verify SM-T570 skeleton evaluates cleanly.
+          nix eval --raw .#nixosConfigurations.sm-t570.config.hardware.deviceTree.name
+          echo ""
+          # Verify repo safety invariants remain intact.
+          python3 ci/t575-aport-checksums.py
+          python3 ci/t575-phosh-preflight.py source
