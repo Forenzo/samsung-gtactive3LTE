@@ -56,6 +56,8 @@ jobs:
           test "$DTB" = "exynos/exynos9810-gtactive3.dtb"
           test "$ROOT_FS" = "ext4"
           test "$ROOT_DEV" = "/dev/disk/by-label/nixos-t575"
+          # Verify linuxManualConfig actually parsed CONFIG_MODULES=y and emits split modules.
+          nix eval --json .#packages.aarch64-linux.kernel-exynos9810 --apply 'k: assert builtins.isPath k.configfile; assert k.config.isYes "MODULES"; assert builtins.elem "modules" k.outputs; assert builtins.elem "modules_install" k.installTargets; { outputs = k.outputs; installTargets = k.installTargets; isModular = k.config.isYes "MODULES"; }'
           # Also verify SM-T570 skeleton evaluates cleanly.
           nix eval --raw .#nixosConfigurations.sm-t570.config.hardware.deviceTree.name
           echo ""

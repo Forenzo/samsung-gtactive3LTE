@@ -107,13 +107,20 @@
 
       # Lightweight pure-evaluation checks (no full ARM64 build required).
       checks.${targetSystem} = {
-        eval-sm-t575-kernel-matches = pkgsAarch64.runCommand "check-t575-eval" { } ''
-          test "${smT575.config.boot.kernelPackages.kernel.modDirVersion}" = "${exynos9810Kernel.modDirVersion}"
-          test "${smT575.config.hardware.deviceTree.name}" = "exynos/exynos9810-gtactive3.dtb"
-          test "${smT575.config.fileSystems."/".fsType}" = "ext4"
-          test "${smT575.config.fileSystems."/".device}" = "/dev/disk/by-label/nixos-t575"
-          touch "$out"
-        '';
+        eval-sm-t575-kernel-matches =
+          assert builtins.isPath exynos9810Kernel.configfile;
+          assert exynos9810Kernel.config.isYes "MODULES";
+          assert builtins.elem "modules" exynos9810Kernel.outputs;
+          assert builtins.elem "modules_install" exynos9810Kernel.installTargets;
+          assert nixpkgs.lib.any (f: nixpkgs.lib.hasPrefix "INSTALL_MOD_PATH=" f) exynos9810Kernel.installFlags;
+          assert exynos9810Kernel.version == exynos9810Kernel.modDirVersion;
+          pkgsAarch64.runCommand "check-t575-eval" { } ''
+            test "${smT575.config.boot.kernelPackages.kernel.modDirVersion}" = "${exynos9810Kernel.modDirVersion}"
+            test "${smT575.config.hardware.deviceTree.name}" = "exynos/exynos9810-gtactive3.dtb"
+            test "${smT575.config.fileSystems."/".fsType}" = "ext4"
+            test "${smT575.config.fileSystems."/".device}" = "/dev/disk/by-label/nixos-t575"
+            touch "$out"
+          '';
       };
     };
 }

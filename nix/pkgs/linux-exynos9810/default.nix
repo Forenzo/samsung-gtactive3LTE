@@ -26,9 +26,9 @@ let
   baseRev = "f47d223627f80cb7a1eb14c585fe6cb35de5e984";
   apkbuildDir = repoRoot + "/pmos/aports/device/testing/linux-postmarketos-exynos9810";
 
-  # Scope the Nix source strictly to the kernel recipe files so userspace,
-  # NixOS module, docs, or CI changes NEVER alter the kernel derivation hash
-  # and therefore never trigger a kernel rebuild.
+  # Scope the Nix source strictly to the kernel patch and extra-source files so
+  # userspace, NixOS module, docs, or CI changes NEVER alter the kernel
+  # derivation hash and therefore never trigger a kernel rebuild.
   kernelFiles = lib.fileset.toSource {
     root = apkbuildDir;
     fileset = lib.fileset.unions [
@@ -44,7 +44,6 @@ let
       (apkbuildDir + "/t575-r36-transition.patch")
       (apkbuildDir + "/t575-r38-power.patch")
       (apkbuildDir + "/t575-r39-power.patch")
-      (apkbuildDir + "/config-postmarketos-exynos9810.aarch64")
     ];
   };
 
@@ -68,8 +67,15 @@ let
     "t575-r39-power.patch"
   ];
 
-  # Extra files injected by APKBUILD prepare() — referenced directly in-repo.
-  configFile = kernelFiles + "/config-postmarketos-exynos9810.aarch64";
+  # MUST be a genuine Nix path (builtins.isPath == true), NOT a store-path
+  # string derived from lib.fileset.toSource!
+  # nixpkgs' pkgs/os-specific/linux/kernel/build.nix only parses configfile via
+  # readConfig when (builtins.isPath configfile || allowImportFromDerivation).
+  # Passing a string caused config={}, isModular=false, missing `modules`
+  # output, missing INSTALL_MOD_PATH, and omitted `modules_install` (CI run
+  # 51951853650). Referencing this single file path keeps kernel derivations
+  # independent of unrelated repo/userspace edits.
+  configFile = apkbuildDir + "/config-postmarketos-exynos9810.aarch64";
 
   # Must match `include/config/kernel.release` built from torvalds/linux
   # f47d223627f80cb7a1eb14c585fe6cb35de5e984 with CONFIG_LOCALVERSION="".
@@ -78,103 +84,169 @@ let
   version = "7.3.0";
   modDirVersion = "7.3.0";
 
-  baseKernel = linuxManualConfig {
-    inherit version modDirVersion;
-    src = upstreamSrc;
-    configfile = configFile;
-    allowImportFromDerivation = false;
-    # Use a deterministic release name matching the Alpine APKBUILD pkgrel
-    # without invalidating the kernel store path on unrelated repo commits.
-    extraMeta = {
-      description = "Mainline Linux 7.3.0 kernel for Samsung Galaxy Tab Active3 (Exynos 9810, r39 baseline)";
-      homepage = "https://github.com/Forenzo/samsung-gtactive3LTE";
-      license = lib.licenses.gpl2Only;
-      platforms = [ "aarch64-linux" ];
+  # nixpkgs 27.05pre's kernel/build.nix unconditionally concatenates per-module
+  # kmodigest `.cer` files during postInstall (assuming CONFIG_MODULE_SIG=y).
+  # The r39 Exynos 9810 config intentionally leaves CONFIG_MODULE_SIG unset,
+  # so Kbuild does not invoke cmd_sign and emits no `.cer` files.
+  kmodigestCatLine = "sed 's/$/\\.cer/' modules.order | xargs -d'\\n' cat > modules.cer";
+  kmodigestRmLine = "sed 's/$/\\.cer/' modules.order | xargs -d'\\n' rm";
+  kmodigestCatReplacement = ''if [ -s modules.order ] && [ -e "$(head -n 1 modules.order).cer" ]; then sed 's/$/\.cer/' modules.order | xargs -d'\n' cat > modules.cer; else : > modules.cer; fi'';
+  kmodigestRmReplacement = ''if [ -s modules.order ] && [ -e "$(head -n 1 modules.order).cer" ]; then sed 's/$/\.cer/' modules.order | xargs -d'\n' rm; fi'';
+
+  baseKernel =
+    assert builtins.isPath configFile;
+    linuxManualConfig {
+      inherit version modDirVersion;
+      src = upstreamSrc;
+      configfile = configFile;
+      allowImportFromDerivation = false;
+      # Use a deterministic release name matching the Alpine APKBUILD pkgrel
+      # without invalidating the kernel store path on unrelated repo commits.
+      extraMeta = {
+        description = "Mainline Linux 7.3.0 kernel for Samsung Galaxy Tab Active3 (Exynos 9810, r39 baseline)";
+        homepage = "https://github.com/Forenzo/samsung-gtactive3LTE";
+        license = lib.licenses.gpl2Only;
+        platforms = [ "aarch64-linux" ];
+      };
     };
-  };
 
-  kernel = baseKernel.overrideAttrs (old: {
-    pname = "linux-exynos9810-${kernelVariant}";
-    name = "linux-exynos9810-${kernelVariant}-${version}-r39";
+  kernel = baseKernel.overrideAttrs (old:
+    let
+      oldPostInstall = old.postInstall or "";
+      hasCat = lib.hasInfix kmodigestCatLine oldPostInstall;
+      hasRm = lib.hasInfix kmodigestRmLine oldPostInstall;
+      patchedPostInstall =
+        assert lib.assertMsg (hasCat && hasRm)
+          "Expected kmodigest modules.cer lines not found in nixpkgs kernel/build.nix postInstall";
+        builtins.replaceStrings
+          [ kmodigestCatLine kmodigestRmLine ]
+          [ kmodigestCatReplacement kmodigestRmReplacement ]
+          oldPostInstall;
+    in
+    {
+      pname = "linux-exynos9810-${kernelVariant}";
+      name = "linux-exynos9810-${kernelVariant}-${version}-r39";
 
-    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
-      bc
-      bison
-      elfutils
-      flex
-      gmp
-      libmpc
-      mpfr
-      openssl
-      pahole
-      perl
-      python3
-      zstd
-    ];
+      nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+        bc
+        bison
+        elfutils
+        flex
+        gmp
+        libmpc
+        mpfr
+        openssl
+        pahole
+        perl
+        python3
+        zstd
+      ];
 
-    # Build uncompressed Image (required for uniLoader / systemd-boot PE header
-    # inspection), modules, and Exynos 9810 device trees.
-    buildFlags = (old.buildFlags or [ ]) ++ [
-      "Image"
-      "modules"
-      "dtbs"
-      "KBUILD_BUILD_VERSION=40-duranium-nixos"
-    ];
+      # With configFile parsed properly (isModular = true), nixpkgs'
+      # old.buildFlags already includes target ("Image"), "scripts_gdb",
+      # "modules", and "dtbs". Only append KBUILD_BUILD_VERSION to avoid
+      # duplicate Make target warnings.
+      buildFlags = (old.buildFlags or [ ]) ++ [
+        "KBUILD_BUILD_VERSION=40-duranium-nixos"
+      ];
 
-    postPatch = (old.postPatch or "") + ''
-      echo "Applying Exynos 9810 r39 patch stack from APKBUILD (--fuzz=0)..."
-      ${lib.concatMapStringsSep "\n" (p: ''
-        echo "  patch: ${p}"
-        patch -p1 --fuzz=0 < "${kernelFiles}/${p}"
-      '') patchFiles}
+      postPatch = (old.postPatch or "") + ''
+        echo "Applying Exynos 9810 r39 patch stack from APKBUILD (--fuzz=0)..."
+        ${lib.concatMapStringsSep "\n" (p: ''
+          echo "  patch: ${p}"
+          patch -p1 --fuzz=0 < "${kernelFiles}/${p}"
+        '') patchFiles}
 
-      # Mirror APKBUILD prepare(): inject LTE audio modules and headphone DTSI
-      # directly from the repo without duplicating source files.
-      cp "${kernelFiles}/gtactive3lte_transport64.c" sound/soc/samsung/
-      cp "${kernelFiles}/t575_tas2562_locked.c" sound/soc/samsung/
+        # Mirror APKBUILD prepare(): inject LTE audio modules and headphone DTSI
+        # directly from the repo without duplicating source files.
+        cp "${kernelFiles}/gtactive3lte_transport64.c" sound/soc/samsung/
+        cp "${kernelFiles}/t575_tas2562_locked.c" sound/soc/samsung/
 
-      cat >> sound/soc/samsung/Makefile <<'EOF'
+        cat >> sound/soc/samsung/Makefile <<'EOF'
 obj-$(CONFIG_SND_SOC_SAMSUNG_GTACTIVE3_RT5665) += snd-soc-gtactive3lte-transport64.o
 snd-soc-gtactive3lte-transport64-y := gtactive3lte_transport64.o
 obj-$(CONFIG_SND_SOC_SAMSUNG_GTACTIVE3_RT5665) += t575-tas2562-safeactive.o
 t575-tas2562-safeactive-y := t575_tas2562_locked.o
 EOF
 
-      cp "${kernelFiles}/t575-headphones.dtsi" arch/arm64/boot/dts/exynos/
-      printf '\n#include "t575-headphones.dtsi"\n' \
-        >> arch/arm64/boot/dts/exynos/exynos9810-gtactive3.dts
-    '';
+        cp "${kernelFiles}/t575-headphones.dtsi" arch/arm64/boot/dts/exynos/
+        printf '\n#include "t575-headphones.dtsi"\n' \
+          >> arch/arm64/boot/dts/exynos/exynos9810-gtactive3.dts
+      '';
 
-    # Guarantee the installed kernel image is uncompressed `Image` and also
-    # expose the two Active3 DTBs under $out/dtbs/exynos/.
-    postInstall = (old.postInstall or "") + ''
-      if [ -f arch/arm64/boot/Image ]; then
-        cp arch/arm64/boot/Image "$out/Image"
-      fi
-      mkdir -p "$out/dtbs/exynos"
-      for dtb in exynos9810-gtactive3.dtb exynos9810-gtactive3wifi.dtb; do
-        if [ -f "arch/arm64/boot/dts/exynos/$dtb" ]; then
-          cp "arch/arm64/boot/dts/exynos/$dtb" "$out/dtbs/exynos/$dtb"
+      # Verify Kbuild's actual kernel.release before postInstall cleans buildRoot.
+      preInstall = (old.preInstall or "") + ''
+        actualRelease="$(cat "$buildRoot/include/config/kernel.release")"
+        echo "Verified Kbuild kernel.release: $actualRelease (expected ${modDirVersion})"
+        if [ "$actualRelease" != "${modDirVersion}" ]; then
+          echo "ERROR: Kbuild kernel.release ($actualRelease) != modDirVersion (${modDirVersion})" >&2
+          exit 1
         fi
-      done
-    '';
+      '';
 
-    # Avoid stripping / breaking module metadata beyond Kbuild's own settings.
-    dontStrip = true;
-    separateDebugInfo = false;
+      # Validate uncompressed Image, both Active3 DTBs, and the split `modules`
+      # output populated by `modules_install`.
+      postInstall = patchedPostInstall + ''
+        if [ -f arch/arm64/boot/Image ] && [ ! -f "$out/Image" ]; then
+          cp arch/arm64/boot/Image "$out/Image"
+        fi
+        mkdir -p "$out/dtbs/exynos"
+        for dtb in exynos9810-gtactive3.dtb exynos9810-gtactive3wifi.dtb; do
+          if [ -f "arch/arm64/boot/dts/exynos/$dtb" ] && [ ! -f "$out/dtbs/exynos/$dtb" ]; then
+            cp "arch/arm64/boot/dts/exynos/$dtb" "$out/dtbs/exynos/$dtb"
+          fi
+        done
 
-    passthru = (old.passthru or { }) // {
-      inherit baseRev configFile kernelVariant modDirVersion patchFiles;
-      # config-postmarketos-exynos9810.aarch64 enables CONFIG_EFI_STUB=y
-      # (line 558), CONFIG_EFI=y, and CONFIG_EFI_GENERIC_STUB=y. Declare it
-      # explicitly here so NixOS systemd-boot assertions pass without IFD.
-      features = (old.passthru.features or old.features or { }) // {
-        efiBootStub = true;
+        echo "Validating Exynos 9810 kernel build outputs..."
+        test -s "$out/Image" || { echo "ERROR: missing or empty $out/Image" >&2; exit 1; }
+        for dtb in exynos9810-gtactive3.dtb exynos9810-gtactive3wifi.dtb; do
+          test -s "$out/dtbs/exynos/$dtb" || {
+            echo "ERROR: missing or empty $out/dtbs/exynos/$dtb" >&2
+            exit 1
+          }
+        done
+
+        if [ ! -v modules ] || [ -z "''${modules:-}" ]; then
+          echo "ERROR: split 'modules' output is missing (is CONFIG_MODULES=y parsed?)" >&2
+          exit 1
+        fi
+        modDir="$modules/lib/modules/${modDirVersion}"
+        test -d "$modDir" || { echo "ERROR: missing module directory $modDir" >&2; exit 1; }
+        test -s "$modDir/modules.order" || { echo "ERROR: missing or empty $modDir/modules.order" >&2; exit 1; }
+        test -f "$modDir/modules.builtin" || { echo "ERROR: missing $modDir/modules.builtin" >&2; exit 1; }
+        test -f "$modDir/modules.cer" || { echo "ERROR: missing $modDir/modules.cer" >&2; exit 1; }
+        test -d "$modDir/kernel" || { echo "ERROR: missing $modDir/kernel" >&2; exit 1; }
+
+        modCount="$(find "$modDir/kernel" -type f \( -name '*.ko' -o -name '*.ko.zst' -o -name '*.ko.xz' -o -name '*.ko.gz' \) | wc -l)"
+        echo "Validated module inventory under $modDir/kernel: $modCount module file(s)"
+        if [ "$modCount" -le 0 ]; then
+          echo "ERROR: no compiled kernel modules found under $modDir/kernel" >&2
+          exit 1
+        fi
+      '';
+
+      # Avoid stripping / breaking module metadata beyond Kbuild's own settings.
+      # Note on patchelf warnings seen in CI run 51951853650:
+      # shrinkRpath logs 128 "wrong ELF type" warnings on relocatable
+      # $dev/lib/modules/<ver>/build/drivers/firmware/efi/libstub/*.o objects
+      # and 2 ".dynamic" warnings on static $dev/lib/modules/<ver>/build/vmlinux.
+      # Zero warnings occurred in $out (Image/dtbs) or on modules; keep fixupPhase
+      # enabled so host tools under $dev/.../scripts/ keep valid RPATHs and shebangs.
+      dontStrip = true;
+      separateDebugInfo = false;
+
+      passthru = (old.passthru or { }) // {
+        inherit baseRev configFile kernelVariant modDirVersion patchFiles;
+        # config-postmarketos-exynos9810.aarch64 enables CONFIG_EFI_STUB=y
+        # (line 558), CONFIG_EFI=y, and CONFIG_EFI_GENERIC_STUB=y. Declare it
+        # explicitly here so NixOS systemd-boot assertions pass without IFD.
+        features = (old.passthru.features or old.features or { }) // {
+          efiBootStub = true;
+        };
+        # Explicit uncompressed image and per-variant DTB paths for boot bundles.
+        imagePath = "${kernel}/Image";
+        dtbPath = variant: "${kernel}/dtbs/exynos/exynos9810-${variant}.dtb";
       };
-      # Explicit uncompressed image and per-variant DTB paths for boot bundles.
-      imagePath = "${kernel}/Image";
-      dtbPath = variant: "${kernel}/dtbs/exynos/exynos9810-${variant}.dtb";
-    };
-  });
+    });
 in
 kernel

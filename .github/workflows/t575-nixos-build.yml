@@ -50,6 +50,18 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
 
+      # Free, zero-secret persistent CI caching backed by GitHub Actions Cache
+      # (10 GB per repo; skips paths already in cache.nixos.org). Used when no
+      # Cachix write token is configured so custom kernel builds persist across runs.
+      - name: Configure free GitHub Actions Nix cache
+        if: ${{ env.CACHIX_AUTH_TOKEN == '' }}
+        uses: DeterminateSystems/magic-nix-cache-action@main
+        with:
+          use-gha-cache: true
+          use-flakehub: false
+          upstream-cache: https://cache.nixos.org
+          diagnostic-endpoint: ""
+
       - name: Configure optional Cachix binary cache
         if: ${{ inputs.push_cachix && env.CACHIX_CACHE_NAME != '' && env.CACHIX_AUTH_TOKEN != '' }}
         uses: cachix/cachix-action@v15
@@ -120,9 +132,9 @@ jobs:
           cp "$KERNEL_OUT/Image" artifacts/Image-exynos9810
           cp "$KERNEL_OUT/dtbs/exynos/exynos9810-gtactive3.dtb" artifacts/exynos9810-gtactive3.dtb
           cp "$KERNEL_OUT/dtbs/exynos/exynos9810-gtactive3wifi.dtb" artifacts/exynos9810-gtactive3wifi.dtb
-          if [ -d "$KERNEL_OUT/lib/modules" ]; then
-            tar -C "$KERNEL_OUT" -cf - lib/modules | zstd -T0 -9 -o artifacts/modules-exynos9810.tar.zst
-          fi
+          MODULES_OUT=$(nix build --no-link --print-out-paths .#packages.aarch64-linux.kernel-exynos9810.modules)
+          test -d "$MODULES_OUT/lib/modules/${{ steps.eval.outputs.kernel_moddir }}/kernel"
+          tar -C "$MODULES_OUT" -cf - lib/modules | zstd -T0 -9 -o artifacts/modules-exynos9810.tar.zst
 
           # Optional compressed ext4 rootfs image
           if [ -e result-rootfs ]; then

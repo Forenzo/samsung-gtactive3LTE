@@ -9,9 +9,15 @@ This document describes how Duranium NixOS reuses binary outputs so kernel rebui
    - Supplies standard `aarch64-linux` userspace packages (`systemd`, OpenSSH, NetworkManager, diagnostic tools, toolchains) directly from upstream without compiling them on CI or on-device.
    - `flake.nix` pins the same `nixpkgs` unstable release tarball revision (`23bf3288d87fd6d46b0f2ef6e7050b770839f5d6`) used by `vanilla-mobile-nixos` (`f44a57a3b77fa6b94b82a1e689795c10e0cb8aa1`).
 
-2. **Project-specific custom cache (Cachix — optional, free tier supported)**
+2. **Free GitHub Actions Nix Cache (`DeterminateSystems/magic-nix-cache-action`)**
+   - Enabled automatically in `.github/workflows/t575-nixos-build.yml` whenever `CACHIX_AUTH_TOKEN` is not configured.
+   - Stores newly built custom store paths (e.g. `kernel-exynos9810`, its `modules`/`dev` outputs, and `gtactive3-usb-prep`) directly in GitHub Actions' built-in cache (free 10 GB per repository, LRU-evicted, no external accounts or secrets required).
+   - Configured with `use-gha-cache: true`, `use-flakehub: false`, `upstream-cache: https://cache.nixos.org`, and `diagnostic-endpoint: ""` so official `cache.nixos.org` paths are never duplicated and no telemetry is sent.
+   - Scoped to GitHub Actions CI only (not publicly pullable by local machines or tablets).
+
+3. **Project-specific custom cache (Cachix — optional, free tier supported)**
    - Stores our custom outputs that are not in `cache.nixos.org`:
-     - `packages.aarch64-linux.kernel-exynos9810`
+     - `packages.aarch64-linux.kernel-exynos9810` (and its split `modules`/`dev` outputs)
      - `packages.aarch64-linux.kernel-exynos9810-configfile` (exposed separately following the `vanilla-mobile-nixos` `pkgs/linux-kernel/default.nix` pattern)
      - `packages.aarch64-linux.gtactive3-usb-prep`
      - custom system derivations and initrd closures
