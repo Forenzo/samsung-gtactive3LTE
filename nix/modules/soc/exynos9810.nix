@@ -14,6 +14,17 @@
         in r24 testing (see docs/STATUS.md). Only flip for isolated tests.
       '';
     };
+
+    usbDualRole = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Enable dual-role-safe USB preparation: skips forcing MAX77705 COM_USB
+        when max77705-usbc has already selected host role or when
+        gtactive3wifi.usb_switch=0 is passed, loads xhci_hcd/xhci_plat_hcd,
+        and installs gtactive3-usb-recovery for gadget recovery testing.
+      '';
+    };
   };
 
   config = lib.mkIf config.duranium.soc.exynos9810.enable {
@@ -138,14 +149,71 @@
         TimeoutStartSec = 60;
         StandardOutput = "journal+console";
       };
-      script = ''
-        ${gtactive3UsbPrep}/bin/gtactive3wifi-usb-prep --gates-only
-        ${pkgs.kmod}/bin/modprobe -a exynos_usi i2c_exynos5 || true
-        ${gtactive3UsbPrep}/bin/gtactive3wifi-usb-prep --switch-only || true
-        ${pkgs.kmod}/bin/modprobe -a phy_exynos5_usbdrd dwc3 dwc3_exynos
-        : > /run/gtactive3wifi/usb-prep.done
-      '';
+      script =
+        if config.duranium.soc.exynos9810.usbDualRole then ''
+          ${gtactive3UsbPrep}/bin/gtactive3wifi-usb-prep --gates-only
+          ${pkgs.kmod}/bin/modprobe -a exynos_usi i2c_exynos5 || true
+          skip_switch=0
+          if ${pkgs.gnugrep}/bin/grep -qw 'gtactive3wifi.usb_switch=0' /proc/cmdline; then
+            skip_switch=1
+          fi
+          for role_file in /sys/class/usb_role/*/role; do
+            if [ -r "$role_file" ] && [ "$(cat "$role_file")" = "host" ]; then
+              echo "gtactive3-usb-prep: USB role is already host ($role_file); skipping COM_USB"
+              skip_switch=1
+            fi
+          done
+          if [ "$skip_switch" -eq 0 ]; then
+            ${gtactive3UsbPrep}/bin/gtactive3wifi-usb-prep --switch-only || true
+          fi
+          ${pkgs.kmod}/bin/modprobe -a phy_exynos5_usbdrd dwc3 dwc3_exynos
+          ${pkgs.kmod}/bin/modprobe -a xhci_hcd xhci_plat_hcd || true
+          : > /run/gtactive3wifi/usb-prep.done
+        '' else ''
+          ${gtactive3UsbPrep}/bin/gtactive3wifi-usb-prep --gates-only
+          ${pkgs.kmod}/bin/modprobe -a exynos_usi i2c_exynos5 || true
+          ${gtactive3UsbPrep}/bin/gtactive3wifi-usb-prep --switch-only || true
+          ${pkgs.kmod}/bin/modprobe -a phy_exynos5_usbdrd dwc3 dwc3_exynos
+          : > /run/gtactive3wifi/usb-prep.done
+        '';
     };
+
+    # Optional manual USB gadget recovery helper (ported from
+    # samsung-gtactive3-common/usb-resume-check.sh) for dual-role testing.
+    environment.systemPackages = lib.mkIf config.duranium.soc.exynos9810.usbDualRole [
+      (pkgs.writeShellScriptBin "gtactive3-usb-recovery" ''
+        set -eu
+        udc=""
+        for d in /sys/class/udc/*; do
+          [ -e "$d/state" ] && udc="''${d##*/}" && break
+        done
+        [ -n "$udc" ] || { echo "ERROR: no USB device controller found" >&2; exit 1; }
+        echo "UDC: $udc state=$(cat "/sys/class/udc/$udc/state")"
+        if [ "$(cat "/sys/class/udc/$udc/state")" = "configured" ]; then
+          echo "PASS: gadget already configured"
+          exit 0
+        fi
+        echo "Soft-reconnecting $udc..."
+        echo disconnect > "/sys/class/udc/$udc/soft_connect"
+        sleep 1
+        echo connect > "/sys/class/udc/$udc/soft_connect"
+        for _ in $(seq 1 15); do
+          if [ "$(cat "/sys/class/udc/$udc/state")" = "configured" ]; then
+            echo "PASS: gadget re-enumerated after soft reconnect"
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "Rebinding gadget UDC..."
+        for g in /sys/kernel/config/usb_gadget/*/UDC; do
+          [ "$(cat "$g" 2>/dev/null)" = "$udc" ] || continue
+          echo > "$g"
+          sleep 1
+          echo "$udc" > "$g"
+        done
+        echo "Final UDC state: $(cat "/sys/class/udc/$udc/state")"
+      '')
+    ];
 
     # Work around BCM4375 PCIe D3 suspend returning -5 (system-sleep-wifi.sh).
     powerManagement.powerDownCommands = ''

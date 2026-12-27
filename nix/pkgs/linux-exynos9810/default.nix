@@ -16,6 +16,12 @@
 , zstd
 , repoRoot
 , kernelVariant ? "t575-r39"
+, configFileOverride ? null
+, extraPatchPaths ? [ ]
+, extraDtbs ? [ ]
+, enableDisplayPort ? false
+, enableSpeakerExperimental ? false
+, releaseSuffix ? "r39"
 , ...
 }:
 
@@ -75,7 +81,18 @@ let
   # output, missing INSTALL_MOD_PATH, and omitted `modules_install` (CI run
   # 51951853650). Referencing this single file path keeps kernel derivations
   # independent of unrelated repo/userspace edits.
-  configFile = apkbuildDir + "/config-postmarketos-exynos9810.aarch64";
+  configFile =
+    if configFileOverride != null
+    then configFileOverride
+    else apkbuildDir + "/config-postmarketos-exynos9810.aarch64";
+
+  dpScaffoldPatch = repoRoot + "/patches/nixos/0002-drm-exynos9810-dp-scaffold.patch";
+  speakerOptinSource = repoRoot + "/drv/audio/t575/t575_tas2562_e10_optin.c";
+  speakerMakefileLine =
+    if enableSpeakerExperimental
+    then "t575-tas2562-safeactive-y := t575_tas2562_e10_optin.o"
+    else "t575-tas2562-safeactive-y := t575_tas2562_locked.o";
+  allDtbs = [ "exynos9810-gtactive3.dtb" "exynos9810-gtactive3wifi.dtb" ] ++ extraDtbs;
 
   # Must match `include/config/kernel.release` built from torvalds/linux
   # f47d223627f80cb7a1eb14c585fe6cb35de5e984 with CONFIG_LOCALVERSION="".
@@ -125,7 +142,7 @@ let
     in
     {
       pname = "linux-exynos9810-${kernelVariant}";
-      name = "linux-exynos9810-${kernelVariant}-${version}-r39";
+      name = "linux-exynos9810-${kernelVariant}-${version}-${releaseSuffix}";
 
       nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
         bc
@@ -155,18 +172,26 @@ let
         ${lib.concatMapStringsSep "\n" (p: ''
           echo "  patch: ${p}"
           patch -p1 --fuzz=0 < "${kernelFiles}/${p}"
-        '') patchFiles}
+        '') patchFiles}${lib.optionalString (extraPatchPaths != [ ]) ("\n" + lib.concatMapStringsSep "\n" (p: ''
+          echo "  extra patch: ${baseNameOf (toString p)}"
+          patch -p1 --fuzz=0 < "${p}"
+        '') extraPatchPaths)}${lib.optionalString enableDisplayPort (
+          "\n        echo \"  opt-in DisplayPort scaffold: 0002-drm-exynos9810-dp-scaffold.patch\"\n"
+          + "        patch -p1 --fuzz=0 < \"${dpScaffoldPatch}\""
+        )}
 
         # Mirror APKBUILD prepare(): inject LTE audio modules and headphone DTSI
         # directly from the repo without duplicating source files.
         cp "${kernelFiles}/gtactive3lte_transport64.c" sound/soc/samsung/
-        cp "${kernelFiles}/t575_tas2562_locked.c" sound/soc/samsung/
+        ${if enableSpeakerExperimental
+          then ''cp "${speakerOptinSource}" sound/soc/samsung/''
+          else ''cp "${kernelFiles}/t575_tas2562_locked.c" sound/soc/samsung/''}
 
         cat >> sound/soc/samsung/Makefile <<'EOF'
 obj-$(CONFIG_SND_SOC_SAMSUNG_GTACTIVE3_RT5665) += snd-soc-gtactive3lte-transport64.o
 snd-soc-gtactive3lte-transport64-y := gtactive3lte_transport64.o
 obj-$(CONFIG_SND_SOC_SAMSUNG_GTACTIVE3_RT5665) += t575-tas2562-safeactive.o
-t575-tas2562-safeactive-y := t575_tas2562_locked.o
+${speakerMakefileLine}
 EOF
 
         cp "${kernelFiles}/t575-headphones.dtsi" arch/arm64/boot/dts/exynos/
@@ -191,7 +216,7 @@ EOF
           cp arch/arm64/boot/Image "$out/Image"
         fi
         mkdir -p "$out/dtbs/exynos"
-        for dtb in exynos9810-gtactive3.dtb exynos9810-gtactive3wifi.dtb; do
+        for dtb in ${lib.concatStringsSep " " allDtbs}; do
           if [ -f "arch/arm64/boot/dts/exynos/$dtb" ] && [ ! -f "$out/dtbs/exynos/$dtb" ]; then
             cp "arch/arm64/boot/dts/exynos/$dtb" "$out/dtbs/exynos/$dtb"
           fi
@@ -199,7 +224,7 @@ EOF
 
         echo "Validating Exynos 9810 kernel build outputs..."
         test -s "$out/Image" || { echo "ERROR: missing or empty $out/Image" >&2; exit 1; }
-        for dtb in exynos9810-gtactive3.dtb exynos9810-gtactive3wifi.dtb; do
+        for dtb in ${lib.concatStringsSep " " allDtbs}; do
           test -s "$out/dtbs/exynos/$dtb" || {
             echo "ERROR: missing or empty $out/dtbs/exynos/$dtb" >&2
             exit 1
@@ -247,6 +272,13 @@ EOF
         imagePath = "${kernel}/Image";
         dtbPath = variant: "${kernel}/dtbs/exynos/exynos9810-${variant}.dtb";
       };
+    } // lib.optionalAttrs enableDisplayPort {
+      # Independently enable the opt-in Exynos 9810 DP scaffold module only
+      # when enableDisplayPort = true (never affects baseline or USB builds).
+      postConfigure = (old.postConfigure or "") + ''
+        echo "CONFIG_DRM_EXYNOS9810_DP=m" >> "$buildRoot/.config"
+        make -C . O="$buildRoot" ARCH=arm64 olddefconfig
+      '';
     });
 in
 kernel
