@@ -1,0 +1,437 @@
+From: Duranium NixOS DisplayPort Research <noreply@example.invalid>
+Subject: [PATCH] drm: exynos9810_dp: add opt-in compile-tested DP AUX/bridge scaffold
+
+Add an independently selectable, default-disabled DRM bridge and
+drm_dp_aux scaffold for the Exynos 9810 DisplayPort v1.4 controller
+(0x11090000).
+
+Hardware register provenance (no invented offsets):
+  - freeza-inc/bm-galaxy-sm9ne-plus-exynos (GPL-2.0)
+    drivers/video/fbdev/exynos/dpu_9810/regs-displayport.h
+    drivers/video/fbdev/exynos/dpu_9810/displayport_reg.c
+  - Reference DTS: exynos9810-star2lte_common.dtsi / starlte_16.dts
+    displayport@0x11090000, displayport_phy@110A0000, dp_dma
+
+Safety & status:
+  - CONFIG_DRM_EXYNOS9810_DP defaults to n and is NOT enabled in either
+    the baseline N1 kernel or the USB host/OTG experimental kernel.
+  - Link training, combo PHY configuration, SBU/orientation mux, MAX77705
+    PD/VDM, and DECON/DPU external CRTC handoff remain explicitly gated
+    behind unverified-hardware guards until confirmed on SM-T575 DTBO.
+  - Compile-tested only; NOT hardware-verified on SM-T575.
+
+---
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -310,6 +310,7 @@
+ source "drivers/gpu/drm/etnaviv/Kconfig"
+ source "drivers/gpu/drm/exynos/Kconfig"
+ source "drivers/gpu/drm/exynos9810/Kconfig"
++source "drivers/gpu/drm/exynos9810_dp/Kconfig"
+ source "drivers/gpu/drm/fsl-dcu/Kconfig"
+ source "drivers/gpu/drm/gma500/Kconfig"
+ source "drivers/gpu/drm/gud/Kconfig"
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -189,6 +189,7 @@
+ # nova-drm is built from drivers/gpu/Makefile together with nova-core.
+ obj-$(CONFIG_DRM_EXYNOS) +=exynos/
+ obj-$(CONFIG_DRM_EXYNOS9810_DPU) += exynos9810/
++obj-$(CONFIG_DRM_EXYNOS9810_DP) += exynos9810_dp/
+ obj-$(CONFIG_DRM_ROCKCHIP) +=rockchip/
+ obj-$(CONFIG_DRM_GMA500) += gma500/
+ obj-$(CONFIG_DRM_UDL) += udl/
+--- /dev/null
++++ b/drivers/gpu/drm/exynos9810_dp/Kconfig
+@@ -0,0 +1,15 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config DRM_EXYNOS9810_DP
++	tristate "Experimental Samsung Exynos 9810 DisplayPort v1.4 scaffold"
++	depends on DRM && OF && (ARCH_EXYNOS || COMPILE_TEST)
++	select DRM_DISPLAY_DP_HELPER
++	select DRM_DISPLAY_HELPER
++	default n
++	help
++	  Experimental, independently selectable DRM bridge and AUX channel
++	  scaffold for the Exynos 9810 DisplayPort controller (0x11090000).
++
++	  Hardware link training, USB/DP combo PHY, SBU orientation mux, and
++	  MAX77705 PD/VDM negotiation are NOT yet wired for SM-T575. Keep
++	  disabled (N) in production and USB host/OTG testing kernels.
++	  If unsure, say N.
+--- /dev/null
++++ b/drivers/gpu/drm/exynos9810_dp/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_DRM_EXYNOS9810_DP) += exynos9810_dp.o
+--- /dev/null
++++ b/drivers/gpu/drm/exynos9810_dp/regs-exynos9810-dp.h
+@@ -0,0 +1,79 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Exynos 9810 DisplayPort v1.4 register definitions.
++ *
++ * Copyright (c) 2016 Samsung Electronics Co., Ltd.
++ * Provenance: freeza-inc/bm-galaxy-sm9ne-plus-exynos
++ *   drivers/video/fbdev/exynos/dpu_9810/regs-displayport.h
++ *
++ * Only offsets verified verbatim from the GPL-2.0 Exynos 9810 reference
++ * source are included here.
++ */
++
++#ifndef _REGS_EXYNOS9810_DP_H_
++#define _REGS_EXYNOS9810_DP_H_
++
++#include <linux/bits.h>
++
++/* System registers (base: 0x11090000) */
++#define DP_SYS_DEVICE_VERSION		0x0000
++#define DP_SYS_SW_RESET_CONTROL		0x0004
++#define DP_SYS_SW_RESET			BIT(0)
++
++#define DP_SYS_MAIN_LINK_BANDWIDTH	0x000c
++#define DP_SYS_LINK_BW_MASK		GENMASK(4, 0)
++
++#define DP_SYS_MAIN_LINK_LANE_COUNT	0x0010
++#define DP_SYS_LANE_COUNT_MASK		GENMASK(2, 0)
++
++#define DP_SYS_SW_FUNCTION_ENABLE	0x0014
++#define DP_SYS_SW_FUNC_EN		BIT(0)
++
++#define DP_SYS_COMMON_FUNCTION_ENABLE	0x0018
++#define DP_SYS_AUX_FUNC_EN		BIT(0)
++#define DP_SYS_PCS_FUNC_EN		BIT(1)
++
++#define DP_SYS_SST1_FUNCTION_ENABLE	0x001c
++#define DP_SYS_SST1_VIDEO_FUNC_EN	BIT(0)
++
++#define DP_SYS_HPD_CONTROL		0x0028
++#define DP_SYS_HPD_STATUS		BIT(8)
++#define DP_SYS_HPD_EVENT_UNPLUG		BIT(7)
++#define DP_SYS_HPD_EVENT_PLUG		BIT(6)
++#define DP_SYS_HPD_EVENT_IRQ		BIT(5)
++#define DP_SYS_HPD_EVENT_CTRL_EN	BIT(4)
++
++/* AUX channel registers */
++#define DP_AUX_CONTROL			0x1000
++#define DP_AUX_POWER_DOWN		BIT(16)
++#define DP_AUX_REPLY_TIMER_MODE_MASK	GENMASK(13, 12)
++#define DP_AUX_REPLY_TIMEOUT_1800US	(0x3 << 12)
++#define DP_AUX_PN_INV			BIT(1)
++
++#define DP_AUX_TRANSACTION_START	0x1004
++#define DP_AUX_TRAN_START		BIT(0)
++
++#define DP_AUX_BUFFER_CLEAR		0x1008
++#define DP_AUX_BUF_CLR			BIT(0)
++
++#define DP_AUX_ADDR_ONLY_COMMAND	0x100c
++#define DP_AUX_ADDR_ONLY_CMD		BIT(0)
++
++#define DP_AUX_REQUEST_CONTROL		0x1010
++#define DP_AUX_REQ_COMM_SHIFT		28
++#define DP_AUX_REQ_ADDR_SHIFT		8
++#define DP_AUX_REQ_LEN_MASK		GENMASK(5, 0)
++
++#define DP_AUX_COMMAND_CONTROL		0x1014
++#define DP_AUX_DEFER_CTRL_EN		BIT(8)
++
++#define DP_AUX_MONITOR_1		0x1018
++#define DP_AUX_CMD_STATUS_MASK		GENMASK(11, 8)
++
++#define DP_AUX_MONITOR_2		0x101c
++#define DP_AUX_ERROR_NUMBER_MASK	GENMASK(7, 0)
++
++#define DP_AUX_TX_DATA_SET0		0x1030
++#define DP_AUX_RX_DATA_SET0		0x1040
++
++#endif /* _REGS_EXYNOS9810_DP_H_ */
+--- /dev/null
++++ b/drivers/gpu/drm/exynos9810_dp/exynos9810_dp.c
+@@ -0,0 +1,275 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Experimental Samsung Exynos 9810 DisplayPort v1.4 DRM bridge scaffold.
++ *
++ * Provenance:
++ *   Register offsets and AUX transaction flow derived from GPL-2.0
++ *   freeza-inc/bm-galaxy-sm9ne-plus-exynos:
++ *     drivers/video/fbdev/exynos/dpu_9810/regs-displayport.h
++ *     drivers/video/fbdev/exynos/dpu_9810/displayport_reg.c
++ *
++ * Status: compile-tested experimental scaffold only.
++ *   - Not enabled in baseline N1 or USB host/OTG experimental kernels.
++ *   - Does NOT drive combo PHY, SBU/orientation mux, MAX77705 PD/VDM,
++ *     or DECON external CRTC until verified against the stock SM-T575 DTBO.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++
++#include <drm/display/drm_dp_helper.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_bridge.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_print.h>
++
++#include "regs-exynos9810-dp.h"
++
++#define DP_AUX_POLL_INTERVAL_US		10
++#define DP_AUX_POLL_TIMEOUT_US		50000
++#define DP_AUX_MAX_BYTES		16
++
++static bool enable_hw_access;
++module_param(enable_hw_access, bool, 0400);
++MODULE_PARM_DESC(enable_hw_access,
++		 "Allow experimental DP register reads/AUX after SM-T575 DTBO verification (default: false)");
++
++struct exynos9810_dp {
++	struct device *dev;
++	void __iomem *regs;
++	struct clk *aclk;
++	struct phy *phy;
++	struct gpio_desc *aux_sw_oe;
++	struct gpio_desc *sbu_sw_sel;
++	struct gpio_desc *usb_con_sel;
++	struct mutex aux_lock;
++	struct drm_dp_aux aux;
++	struct drm_bridge bridge;
++};
++
++static inline struct exynos9810_dp *bridge_to_dp(struct drm_bridge *bridge)
++{
++	return container_of(bridge, struct exynos9810_dp, bridge);
++}
++
++static inline struct exynos9810_dp *aux_to_dp(struct drm_dp_aux *aux)
++{
++	return container_of(aux, struct exynos9810_dp, aux);
++}
++
++static inline u32 dp_read(struct exynos9810_dp *dp, u32 reg)
++{
++	return readl(dp->regs + reg);
++}
++
++static inline void dp_write(struct exynos9810_dp *dp, u32 reg, u32 val)
++{
++	writel(val, dp->regs + reg);
++}
++
++static ssize_t exynos9810_dp_aux_transfer(struct drm_dp_aux *aux,
++					  struct drm_dp_aux_msg *msg)
++{
++	struct exynos9810_dp *dp = aux_to_dp(aux);
++	u8 *buf = msg->buffer;
++	u32 req, state, mon1, mon2;
++	unsigned int i;
++	int ret;
++
++	if (!enable_hw_access)
++		return -EPERM;
++
++	if (msg->size > DP_AUX_MAX_BYTES)
++		return -EINVAL;
++
++	mutex_lock(&dp->aux_lock);
++
++	/* Clear AUX FIFO and enable hardware DEFER retry handling. */
++	dp_write(dp, DP_AUX_BUFFER_CLEAR, DP_AUX_BUF_CLR);
++	dp_write(dp, DP_AUX_COMMAND_CONTROL, DP_AUX_DEFER_CTRL_EN);
++	dp_write(dp, DP_AUX_CONTROL,
++		 (dp_read(dp, DP_AUX_CONTROL) & ~DP_AUX_REPLY_TIMER_MODE_MASK) |
++		 DP_AUX_REPLY_TIMEOUT_1800US);
++
++	if (msg->size == 0) {
++		dp_write(dp, DP_AUX_ADDR_ONLY_COMMAND, DP_AUX_ADDR_ONLY_CMD);
++		req = ((u32)(msg->request & 0xf) << DP_AUX_REQ_COMM_SHIFT) |
++		      ((u32)(msg->address & 0xfffff) << DP_AUX_REQ_ADDR_SHIFT);
++	} else {
++		dp_write(dp, DP_AUX_ADDR_ONLY_COMMAND, 0);
++		req = ((u32)(msg->request & 0xf) << DP_AUX_REQ_COMM_SHIFT) |
++		      ((u32)(msg->address & 0xfffff) << DP_AUX_REQ_ADDR_SHIFT) |
++		      ((msg->size - 1) & DP_AUX_REQ_LEN_MASK);
++	}
++	dp_write(dp, DP_AUX_REQUEST_CONTROL, req);
++
++	/* Write payload bytes for write requests (TX_DATA_SET0..3, LE packed). */
++	if (!(msg->request & DP_AUX_I2C_READ) &&
++	    !(msg->request & DP_AUX_NATIVE_READ) &&
++	    msg->size > 0 && buf) {
++		for (i = 0; i < msg->size; i += 4) {
++			u32 word = 0;
++			unsigned int j;
++
++			for (j = 0; j < 4 && (i + j) < msg->size; j++)
++				word |= (u32)buf[i + j] << (j * 8);
++			dp_write(dp, DP_AUX_TX_DATA_SET0 + i, word);
++		}
++	}
++
++	/* Trigger AUX transaction and wait for hardware completion. */
++	dp_write(dp, DP_AUX_TRANSACTION_START, DP_AUX_TRAN_START);
++	ret = readl_poll_timeout(dp->regs + DP_AUX_TRANSACTION_START, state,
++				 !(state & DP_AUX_TRAN_START),
++				 DP_AUX_POLL_INTERVAL_US,
++				 DP_AUX_POLL_TIMEOUT_US);
++	if (ret) {
++		msg->reply = DP_AUX_NATIVE_REPLY_NACK;
++		goto out;
++	}
++
++	mon1 = dp_read(dp, DP_AUX_MONITOR_1);
++	mon2 = dp_read(dp, DP_AUX_MONITOR_2);
++	if ((mon1 & DP_AUX_CMD_STATUS_MASK) || (mon2 & DP_AUX_ERROR_NUMBER_MASK)) {
++		drm_dbg_kms(dp->bridge.dev,
++			    "AUX error: mon1=0x%08x mon2=0x%08x\n", mon1, mon2);
++		ret = -EIO;
++		goto out;
++	}
++
++	if (((msg->request & DP_AUX_I2C_READ) ||
++	     (msg->request & DP_AUX_NATIVE_READ)) &&
++	    msg->size > 0 && buf) {
++		for (i = 0; i < msg->size; i += 4) {
++			u32 word = dp_read(dp, DP_AUX_RX_DATA_SET0 + i);
++			unsigned int j;
++
++			for (j = 0; j < 4 && (i + j) < msg->size; j++)
++				buf[i + j] = (word >> (j * 8)) & 0xff;
++		}
++	}
++
++	msg->reply = DP_AUX_NATIVE_REPLY_ACK;
++	ret = msg->size;
++
++out:
++	mutex_unlock(&dp->aux_lock);
++	return ret;
++}
++
++static enum drm_connector_status
++exynos9810_dp_detect(struct drm_bridge *bridge, struct drm_connector *connector)
++{
++	struct exynos9810_dp *dp = bridge_to_dp(bridge);
++
++	if (!enable_hw_access)
++		return connector_status_disconnected;
++
++	if (dp_read(dp, DP_SYS_HPD_CONTROL) & DP_SYS_HPD_STATUS)
++		return connector_status_connected;
++
++	return connector_status_disconnected;
++}
++
++static void exynos9810_dp_atomic_enable(struct drm_bridge *bridge,
++					struct drm_atomic_commit *commit)
++{
++	struct exynos9810_dp *dp = bridge_to_dp(bridge);
++
++	/*
++	 * Combo PHY (0x110a0000), link training, SBU/orientation mux, MAX77705
++	 * PD/VDM, and DECON-T external CRTC handoff require stock SM-T575 DTBO
++	 * confirmation before enabling live video output.
++	 */
++	dev_warn_once(dp->dev,
++		      "exynos9810_dp: link training and DPU handoff not yet enabled\n");
++}
++
++static const struct drm_bridge_funcs exynos9810_dp_bridge_funcs = {
++	.detect = exynos9810_dp_detect,
++	.atomic_enable = exynos9810_dp_atomic_enable,
++	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
++	.atomic_create_state = drm_atomic_helper_bridge_create_state,
++};
++
++static int exynos9810_dp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct exynos9810_dp *dp;
++	int ret;
++
++	dp = devm_drm_bridge_alloc(dev, struct exynos9810_dp, bridge,
++				   &exynos9810_dp_bridge_funcs);
++	if (IS_ERR(dp))
++		return PTR_ERR(dp);
++
++	dp->dev = dev;
++	mutex_init(&dp->aux_lock);
++
++	dp->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(dp->regs))
++		return PTR_ERR(dp->regs);
++
++	dp->aclk = devm_clk_get_optional(dev, "aclk");
++	if (IS_ERR(dp->aclk))
++		return dev_err_probe(dev, PTR_ERR(dp->aclk), "failed to get aclk\n");
++
++	dp->phy = devm_phy_optional_get(dev, "displayport_phy");
++	if (IS_ERR(dp->phy))
++		return dev_err_probe(dev, PTR_ERR(dp->phy), "failed to get DP PHY\n");
++
++	dp->aux_sw_oe = devm_gpiod_get_optional(dev, "aux-sw-oe", GPIOD_ASIS);
++	if (IS_ERR(dp->aux_sw_oe))
++		return dev_err_probe(dev, PTR_ERR(dp->aux_sw_oe), "failed to get aux-sw-oe GPIO\n");
++	dp->sbu_sw_sel = devm_gpiod_get_optional(dev, "sbu-sw-sel", GPIOD_ASIS);
++	if (IS_ERR(dp->sbu_sw_sel))
++		return dev_err_probe(dev, PTR_ERR(dp->sbu_sw_sel), "failed to get sbu-sw-sel GPIO\n");
++	dp->usb_con_sel = devm_gpiod_get_optional(dev, "usb-con-sel", GPIOD_ASIS);
++	if (IS_ERR(dp->usb_con_sel))
++		return dev_err_probe(dev, PTR_ERR(dp->usb_con_sel), "failed to get usb-con-sel GPIO\n");
++
++	dp->aux.name = "exynos9810-dp-aux";
++	dp->aux.dev = dev;
++	dp->aux.transfer = exynos9810_dp_aux_transfer;
++	ret = drm_dp_aux_register(&dp->aux);
++	if (ret)
++		return ret;
++
++	dp->bridge.of_node = dev->of_node;
++	dp->bridge.ops = DRM_BRIDGE_OP_DETECT;
++	dp->bridge.type = DRM_MODE_CONNECTOR_DisplayPort;
++	ret = devm_drm_bridge_add(dev, &dp->bridge);
++	if (ret) {
++		drm_dp_aux_unregister(&dp->aux);
++		return ret;
++	}
++
++	platform_set_drvdata(pdev, dp);
++	dev_info(dev, "Exynos 9810 DP scaffold registered (enable_hw_access=%d)\n",
++		 enable_hw_access);
++	return 0;
++}
++
++static void exynos9810_dp_remove(struct platform_device *pdev)
++{
++	struct exynos9810_dp *dp = platform_get_drvdata(pdev);
++
++	drm_dp_aux_unregister(&dp->aux);
++}
++
++static const struct of_device_id exynos9810_dp_of_match[] = {
++	{ .compatible = "samsung,exynos9810-displayport" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, exynos9810_dp_of_match);
++
++static struct platform_driver exynos9810_dp_driver = {
++	.probe = exynos9810_dp_probe,
++	.remove = exynos9810_dp_remove,
++	.driver = {
++		.name = "exynos9810-dp",
++		.of_match_table = exynos9810_dp_of_match,
++	},
++};
++module_platform_driver(exynos9810_dp_driver);
++
++MODULE_DESCRIPTION("Experimental Samsung Exynos 9810 DisplayPort v1.4 DRM scaffold");
++MODULE_LICENSE("GPL");
