@@ -26,23 +26,37 @@
     # Include storage modules in initrd for root filesystem discovery.
     # Disable NixOS's default x86/PCI/SATA initrd module list so initrd build
     # only requests modules actually compiled in our Exynos 9810 kernel
-    # (SCSI, BLK_DEV_SD, EXT4_FS, VFAT_FS, AUTOFS_FS, EFIVAR_FS are built-in).
+    # (SCSI, BLK_DEV_SD, EXT4_FS, VFAT_FS, AUTOFS_FS, EFIVAR_FS, and Exynos
+    # clock controllers via CONFIG_COMMON_CLK_SAMSUNG are built-in).
     boot.initrd.includeDefaultModules = false;
     boot.initrd.availableKernelModules = [
-      "phy_samsung_ufs"
+      # Internal UFS (ufs@11120000); CONFIG_PHY_SAMSUNG_UFS builds phy-exynos-ufs.ko
+      "phy_exynos_ufs"
       "ufshcd_core"
       "ufshcd_pltfrm"
       "ufs_exynos"
+      # microSD (mmc_2: mmc@11500000) and its S2MPS18 LDO31/LDO2 regulator stack
       "mmc_core"
       "mmc_block"
       "dw_mmc"
       "dw_mmc_pltfm"
       "dw_mmc_exynos"
+      "exynos_mailbox"
+      "acpm_protocol"
+      "sec_core"
+      "sec_acpm"
+      "s2mps11"
+      # USI/I2C and optional USB HID input
       "exynos_usi"
       "i2c_exynos5"
       "hid_generic"
       "usbhid"
     ];
+
+    # Exynos 9810 SM-T575 has no TPM2 and r39 leaves CONFIG_TCG_TPM unset;
+    # otherwise NixOS systemd/tpm2.nix injects missing tpm-tis / tpm-crb modules.
+    boot.initrd.systemd.tpm2.enable = lib.mkDefault false;
+    systemd.tpm2.enable = lib.mkDefault false;
 
     # Set console log level cleanly via NixOS option (avoids NixOS appending
     # a trailing loglevel=4 that overrides loglevel=7 during bring-up).
