@@ -1,0 +1,56 @@
+From: Duranium NixOS Hardware Audit <noreply@example.invalid>
+Subject: [PATCH] arm64: dts: exynos: add opt-in SM-T575 USB OTG overlay
+
+Mirror exynos9810-gtactive3wifi-otg.dtso for the LTE variant (SM-T575).
+Base exynos9810-gtactive3.dtb remains peripheral-only so the USB NCM
+gadget debug link stays intact during bring-up.
+
+Do NOT apply by default until xHCI/DWC3 dual-role options are enabled
+in a reviewed experimental kernel revision and role switching plus
+gadget recovery have been verified on physical SM-T575 hardware.
+
+---
+--- a/arch/arm64/boot/dts/exynos/Makefile
++++ b/arch/arm64/boot/dts/exynos/Makefile
+@@ -17,6 +17,7 @@
+ 	exynos8855-smdk.dtb		\
+ 	exynos8895-dreamlte.dtb		\
+ 	exynos9810-gtactive3.dtb	\
++	exynos9810-gtactive3-otg.dtb	\
+ 	exynos9810-gtactive3wifi.dtb	\
+ 	exynos9810-gtactive3wifi-i2cgpio.dtb \
+ 	exynos9810-gtactive3wifi-grip.dtb \
+@@ -31,6 +32,8 @@
+ 	exynosautov9-sadk.dtb		\
+ 	exynosautov920-sadk.dtb
+ 
++exynos9810-gtactive3-otg-dtbs := exynos9810-gtactive3.dtb \
++	exynos9810-gtactive3-otg.dtbo
+ exynos9810-gtactive3wifi-i2cgpio-dtbs := exynos9810-gtactive3wifi.dtb \
+ 	exynos9810-gtactive3wifi-i2cgpio.dtbo
+ exynos9810-gtactive3wifi-grip-dtbs := exynos9810-gtactive3wifi.dtb \
+--- /dev/null
++++ b/arch/arm64/boot/dts/exynos/exynos9810-gtactive3-otg.dtso
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
++/*
++ * Opt-in SM-T575 LTE variant with USB host (OTG) support on the USB-C port:
++ * the MAX77705 USB-C block switches DWC3 to the host role and enables the
++ * 5 V boost (max77705_otg_vbus) while a device (Rd, e.g. an OTG adapter)
++ * is attached, returning to device role otherwise. The base DTB remains
++ * peripheral-only because the USB gadget is the recovery/debug link.
++ */
++
++/dts-v1/;
++/plugin/;
++
++&usbdrd_dwc3 {
++	dr_mode = "otg";
++	usb-role-switch;
++	role-switch-default-mode = "peripheral";
++};
++
++&max77705_usbc {
++	usb-role-switch = <&usbdrd_dwc3>;
++	vbus-supply = <&max77705_otg_vbus>;
++};
