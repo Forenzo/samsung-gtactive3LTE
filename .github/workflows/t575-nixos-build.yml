@@ -260,7 +260,7 @@ jobs:
           tar -C "$MODULES_OUT" -cf - lib/modules | zstd -T0 -9 -o "artifacts/modules-${KERNEL_ATTR}.tar.zst"
 
           if [ -e result-rootfs ]; then
-            zstd -T0 -9 -c result-rootfs > "artifacts/${PREFIX}-rootfs-ext4.img.zst"
+            zstd -T0 -9 -c "$(readlink -f result-rootfs)" > "artifacts/${PREFIX}-rootfs-ext4.img.zst"
           fi
 
           INITRD_OUT=$(nix build --no-link --print-out-paths ".#packages.aarch64-linux.initrd-${TARGET}")
