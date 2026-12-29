@@ -107,6 +107,16 @@
         imageSizeMiB = 4096;
       };
 
+      rootfsSmT575HwExpExt4 = pkgsAarch64.callPackage ./nix/pkgs/rootfs-image {
+        nixosSystem = smT575HwExp;
+        label = "nixos-t575-hwexp";
+        imageSizeMiB = 4096;
+      };
+
+      t575NixosDiag = pkgsAarch64.writeShellScriptBin "t575-nixos-diag" (
+        builtins.readFile ./scripts/t575-nixos-diag.sh
+      );
+
       efiBootBundleSmT575 = pkgsAarch64.callPackage ./nix/pkgs/efi-boot-bundle {
         nixosSystem = smT575;
         entryName = "duranium-nixos-n1";
@@ -132,6 +142,7 @@
         device-sm-t575-hw-exp = ./nix/modules/devices/sm-t575-hw-exp.nix;
         device-sm-t570 = ./nix/modules/devices/sm-t570.nix;
         audio-t575 = ./nix/modules/audio/t575-audio.nix;
+        profile-dev = ./nix/modules/profiles/dev.nix;
       };
 
       nixosConfigurations = {
@@ -151,6 +162,7 @@
           cp "${exynos9810Kernel.configfile}" "$out"
         '';
         gtactive3-usb-prep = gtactive3UsbPrep;
+        t575-nixos-diag = t575NixosDiag;
         dtb-gtactive3 = pkgsAarch64.runCommand "exynos9810-gtactive3.dtb" { } ''
           cp "${exynos9810Kernel}/dtbs/exynos/exynos9810-gtactive3.dtb" "$out"
         '';
@@ -167,6 +179,7 @@
         toplevel-sm-t575-hw-exp = smT575HwExp.config.system.build.toplevel;
         initrd-sm-t575-hw-exp = smT575HwExp.config.system.build.initialRamdisk;
         efi-boot-bundle-sm-t575-hw-exp = efiBootBundleSmT575HwExp;
+        rootfs-sm-t575-hw-exp-ext4 = rootfsSmT575HwExpExt4;
       };
 
       # Lightweight pure-evaluation checks (no full ARM64 build required).

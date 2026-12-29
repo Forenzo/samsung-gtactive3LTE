@@ -1,20 +1,17 @@
 # Dedicated Duranium NixOS ARM64 build workflow.
 # Runs manually via workflow_dispatch to avoid expensive full builds on minor commits.
 # Uses native ARM64 GitHub-hosted runners (ubuntu-24.04-arm), available for this
-# public repository. Fallback strategy if native ARM64 runners are unavailable:
-# switch runs-on to ubuntu-24.04, configure qemu-user-static/binfmt for aarch64,
-# or build with nixpkgs cross-compilation (`pkgsCross.aarch64-multiplatform`)
-# at significantly higher build duration.
+# public repository.
 #
-# Caching strategy:
-#   Prior run 52084057394 hit GitHub Cache API rate limiting (HTTP 418 /
-#   ResourceExhausted) in magic-nix-cache-action when pushing hundreds of
-#   individual NAR files. We now persist ONLY custom built outputs (kernel,
-#   modules, dev, gtactive3-usb-prep) via a single actions/cache@v4 archive
-#   backed by `nix copy --to file://...`, keyed strictly by kernel + usb-prep
-#   derivation hashes (2 API calls total, zero secrets, free, and 100% reused
-#   across userspace-only commits). Optional Cachix remains supported whenever
-#   CACHIX_AUTH_TOKEN is configured.
+# Cache-survival design:
+#   1. Build custom kernel, modules, and gtactive3-usb-prep FIRST.
+#   2. Export and save the single-archive actions/cache@v4 Nix file:// cache
+#      IMMEDIATELY — BEFORE building userspace/initrd/rootfs — so a failed
+#      userspace build can NEVER lose a completed kernel compilation.
+#   3. Key strictly on kernel + usb-prep derivation hashes so userspace-only
+#      commits hit the exact same cache and skip kernel recompilation.
+#   4. Use 2 cache API calls total (restore + save), eliminating the HTTP 418 /
+#      ResourceExhausted rate limits hit by magic-nix-cache-action in run 52084057394.
 name: t575-nixos-build
 
 on:
@@ -29,10 +26,15 @@ on:
           - sm-t575
           - sm-t575-hw-exp
       build_rootfs_image:
-        description: "Build and upload compressed ext4 rootfs image (sm-t575 only)"
+        description: "Build and upload compressed ext4 rootfs image"
         required: false
         type: boolean
         default: true
+      compile_extra_kernels:
+        description: "Also compile-test independent DP scaffold and E10+ speaker kernels"
+        required: false
+        type: boolean
+        default: false
       push_cachix:
         description: "Push built outputs to Cachix (requires CACHIX_AUTH_TOKEN & CACHIX_CACHE_NAME secrets)"
         required: false
@@ -99,6 +101,7 @@ jobs:
           KERNEL_DRV=$(nix eval --raw ".#packages.aarch64-linux.${KERNEL_ATTR}.drvPath")
           USBPREP_DRV=$(nix eval --raw ".#packages.aarch64-linux.gtactive3-usb-prep.drvPath")
           TOPLEVEL_DRV=$(nix eval --raw ".#nixosConfigurations.${TARGET}.config.system.build.toplevel.drvPath")
+          INITRD_DRV=$(nix eval --raw ".#packages.aarch64-linux.initrd-${TARGET}.drvPath")
           KERNEL_VER=$(nix eval --raw ".#packages.aarch64-linux.${KERNEL_ATTR}.version")
           KERNEL_MODDIR=$(nix eval --raw ".#packages.aarch64-linux.${KERNEL_ATTR}.modDirVersion")
           BASE_REV=$(nix eval --raw ".#packages.aarch64-linux.${KERNEL_ATTR}.baseRev")
@@ -111,6 +114,7 @@ jobs:
           echo "kernel_drv=${KERNEL_DRV}" >> "$GITHUB_OUTPUT"
           echo "usbprep_drv=${USBPREP_DRV}" >> "$GITHUB_OUTPUT"
           echo "toplevel_drv=${TOPLEVEL_DRV}" >> "$GITHUB_OUTPUT"
+          echo "initrd_drv=${INITRD_DRV}" >> "$GITHUB_OUTPUT"
           echo "kernel_version=${KERNEL_VER}" >> "$GITHUB_OUTPUT"
           echo "kernel_moddir=${KERNEL_MODDIR}" >> "$GITHUB_OUTPUT"
           echo "kernel_base_rev=${BASE_REV}" >> "$GITHUB_OUTPUT"
@@ -122,6 +126,7 @@ jobs:
           echo "Kernel drvPath:   ${KERNEL_DRV}"
           echo "USB-prep drvPath: ${USBPREP_DRV}"
           echo "Toplevel drvPath: ${TOPLEVEL_DRV}"
+          echo "Initrd drvPath:   ${INITRD_DRV}"
           echo "Kernel version:   ${KERNEL_VER} (base ${BASE_REV})"
           echo "Cache key:        t575-nix-custom-aarch64-${KERNEL_HASH}-${USBPREP_HASH}"
 
@@ -142,26 +147,29 @@ jobs:
             xargs -a "${CACHE_DIR}/store-paths.txt" \
               nix copy --no-check-sigs --from "file://${CACHE_DIR}"
             echo "kernel_cache_reused=true" >> "$GITHUB_ENV"
+            du -sh "$CACHE_DIR" | tee "${RUNNER_TEMP}/cache-size.txt"
           else
             echo "WARN: cache restored without store-paths.txt; will rebuild"
             echo "kernel_cache_reused=false" >> "$GITHUB_ENV"
           fi
 
-      - name: Build kernel, modules, DTBs, system closure, initrd, and EFI bundle
-        id: build
+      # Build kernel + modules + usb-prep FIRST so they can be persisted even if
+      # a downstream userspace/initrd/rootfs build later fails.
+      - name: Build custom kernel, modules, and gtactive3-usb-prep
+        id: kernel-build
         run: |
           set -euo pipefail
           START=$(date +%s)
-          nix build --print-build-logs \
+          nix build --print-build-logs --no-link \
             ".#packages.aarch64-linux.${{ steps.eval.outputs.kernel_attr }}" \
-            ".#packages.aarch64-linux.gtactive3-usb-prep" \
-            ".#packages.aarch64-linux.toplevel-${TARGET}" \
-            ".#packages.aarch64-linux.initrd-${TARGET}" \
-            ".#packages.aarch64-linux.efi-boot-bundle-${TARGET}"
+            ".#packages.aarch64-linux.${{ steps.eval.outputs.kernel_attr }}.modules" \
+            ".#packages.aarch64-linux.gtactive3-usb-prep"
           END=$(date +%s)
-          echo "core_build_seconds=$((END - START))" >> "$GITHUB_OUTPUT"
+          echo "kernel_build_seconds=$((END - START))" >> "$GITHUB_OUTPUT"
+          echo "Kernel step completed in $((END - START))s"
 
       - name: Export custom kernel outputs to single-archive Nix cache (on miss)
+        id: cache-export
         if: ${{ steps.nix-cache.outputs.cache-hit != 'true' || env.kernel_cache_reused != 'true' }}
         run: |
           set -euo pipefail
@@ -183,24 +191,51 @@ jobs:
           cat "${CACHE_DIR}/store-paths.txt"
           xargs -a "${CACHE_DIR}/store-paths.txt" \
             nix copy --to "file://${CACHE_DIR}?compression=zstd"
-          du -sh "$CACHE_DIR"
+          SIZE=$(du -sh "$CACHE_DIR" | tee "${RUNNER_TEMP}/cache-size.txt" | awk '{print $1}')
+          echo "cache_dir_size=${SIZE}" >> "$GITHUB_OUTPUT"
 
-      - name: Save single-archive Nix cache for custom kernel outputs
-        if: ${{ steps.nix-cache.outputs.cache-hit != 'true' }}
+      - name: Save single-archive Nix cache IMMEDIATELY (survives userspace failures)
+        if: ${{ steps.nix-cache.outputs.cache-hit != 'true' || env.kernel_cache_reused != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/nix-kernel-cache
           key: ${{ steps.eval.outputs.cache_key }}
 
-      - name: Build deployable ext4 rootfs image
-        id: image
-        if: ${{ inputs.build_rootfs_image && (inputs.target || 'sm-t575') == 'sm-t575' }}
+      - name: Build NixOS system closure, initrd, and EFI boot bundle
+        id: userspace-build
         run: |
           set -euo pipefail
           START=$(date +%s)
-          nix build --print-build-logs -o result-rootfs .#packages.aarch64-linux.rootfs-sm-t575-ext4
+          nix build --print-build-logs --no-link \
+            ".#packages.aarch64-linux.toplevel-${TARGET}" \
+            ".#packages.aarch64-linux.initrd-${TARGET}" \
+            ".#packages.aarch64-linux.efi-boot-bundle-${TARGET}"
+          END=$(date +%s)
+          echo "userspace_build_seconds=$((END - START))" >> "$GITHUB_OUTPUT"
+          echo "Userspace/initrd/EFI step completed in $((END - START))s"
+
+      - name: Build deployable ext4 rootfs image
+        id: image
+        if: ${{ inputs.build_rootfs_image }}
+        run: |
+          set -euo pipefail
+          START=$(date +%s)
+          nix build --print-build-logs -o result-rootfs ".#packages.aarch64-linux.rootfs-${TARGET}-ext4"
           END=$(date +%s)
           echo "image_build_seconds=$((END - START))" >> "$GITHUB_OUTPUT"
+          echo "Rootfs image step completed in $((END - START))s"
+
+      - name: Optional compile-test of independent DisplayPort scaffold and E10+ speaker kernels
+        id: extra-kernels
+        if: ${{ inputs.compile_extra_kernels }}
+        run: |
+          set -euo pipefail
+          START=$(date +%s)
+          nix build --print-build-logs --no-link \
+            .#packages.aarch64-linux.kernel-exynos9810-hw-exp-dp \
+            .#packages.aarch64-linux.kernel-exynos9810-hw-exp-spk
+          END=$(date +%s)
+          echo "extra_kernels_seconds=$((END - START))" >> "$GITHUB_OUTPUT"
 
       - name: Package compressed artifacts, checksums, and build manifest
         run: |
@@ -221,12 +256,17 @@ jobs:
           fi
           MODULES_OUT=$(nix build --no-link --print-out-paths ".#packages.aarch64-linux.${KERNEL_ATTR}.modules")
           test -d "$MODULES_OUT/lib/modules/${{ steps.eval.outputs.kernel_moddir }}/kernel"
+          MOD_COUNT=$(find "$MODULES_OUT/lib/modules/${{ steps.eval.outputs.kernel_moddir }}/kernel" -type f \( -name '*.ko' -o -name '*.ko.zst' -o -name '*.ko.xz' -o -name '*.ko.gz' \) | wc -l)
           tar -C "$MODULES_OUT" -cf - lib/modules | zstd -T0 -9 -o "artifacts/modules-${KERNEL_ATTR}.tar.zst"
 
           if [ -e result-rootfs ]; then
             zstd -T0 -9 -c result-rootfs > "artifacts/${PREFIX}-rootfs-ext4.img.zst"
           fi
 
+          INITRD_OUT=$(nix build --no-link --print-out-paths ".#packages.aarch64-linux.initrd-${TARGET}")
+          cp "$INITRD_OUT/initrd" "artifacts/initrd-${PREFIX}"
+
+          CACHE_SIZE="$(cat "${RUNNER_TEMP}/cache-size.txt" 2>/dev/null || echo unknown)"
           {
             echo "target=${TARGET}"
             echo "git_sha=$(git rev-parse HEAD)"
@@ -236,12 +276,18 @@ jobs:
             echo "kernel_version=${{ steps.eval.outputs.kernel_version }}"
             echo "kernel_moddir=${{ steps.eval.outputs.kernel_moddir }}"
             echo "kernel_base_rev=${{ steps.eval.outputs.kernel_base_rev }}"
+            echo "kernel_module_count=${MOD_COUNT}"
             echo "kernel_drv=${{ steps.eval.outputs.kernel_drv }}"
+            echo "usbprep_drv=${{ steps.eval.outputs.usbprep_drv }}"
             echo "toplevel_drv=${{ steps.eval.outputs.toplevel_drv }}"
+            echo "initrd_drv=${{ steps.eval.outputs.initrd_drv }}"
             echo "kernel_cache_key=${{ steps.eval.outputs.cache_key }}"
             echo "kernel_cache_reused=${kernel_cache_reused:-false}"
-            echo "core_build_seconds=${{ steps.build.outputs.core_build_seconds }}"
+            echo "kernel_cache_size=${CACHE_SIZE}"
+            echo "kernel_build_seconds=${{ steps.kernel-build.outputs.kernel_build_seconds }}"
+            echo "userspace_build_seconds=${{ steps.userspace-build.outputs.userspace_build_seconds }}"
             echo "image_build_seconds=${{ steps.image.outputs.image_build_seconds || 'skipped' }}"
+            echo "extra_kernels_seconds=${{ steps.extra-kernels.outputs.extra_kernels_seconds || 'skipped' }}"
             echo "hardware_boot_verified=false"
             echo "artifact_sizes_bytes:"
             ls -l artifacts/ | tail -n +2

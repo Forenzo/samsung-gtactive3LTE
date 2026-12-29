@@ -90,9 +90,8 @@ in
       options t575_tas2562_safeactive allow_activation=${if cfg.enableExperimentalSpeaker then "1 max_session_ms=${toString cfg.speakerMaxSessionMs}" else "0"}
     '';
 
-    # Make runtime-supplied firmware under /var/lib/firmware visible to the kernel
-    # without committing any proprietary blobs to Git.
-    boot.kernelParams = [ "firmware_class.path=/var/lib/firmware" ];
+    # Runtime-supplied firmware under /var/lib/firmware is already wired via
+    # firmware_class.path=/var/lib/firmware in nix/modules/vendors/samsung.nix.
 
     environment.systemPackages = [
       pkgs.alsa-utils
