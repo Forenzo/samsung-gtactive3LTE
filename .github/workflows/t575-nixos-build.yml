@@ -249,10 +249,10 @@ jobs:
           tar -C "$EFI_OUT" -cf - . | zstd -T0 -9 -o "artifacts/${PREFIX}-efi-bundle.tar.zst"
 
           KERNEL_OUT=$(nix build --no-link --print-out-paths ".#packages.aarch64-linux.${KERNEL_ATTR}")
-          cp "$KERNEL_OUT/Image" "artifacts/Image-${KERNEL_ATTR}"
-          cp "$KERNEL_OUT/dtbs/exynos/${DTB_FILE}" "artifacts/${DTB_FILE}"
-          if [ -f "$KERNEL_OUT/dtbs/exynos/exynos9810-gtactive3.dtb" ]; then
-            cp "$KERNEL_OUT/dtbs/exynos/exynos9810-gtactive3.dtb" artifacts/exynos9810-gtactive3.dtb
+          install -m644 "$KERNEL_OUT/Image" "artifacts/Image-${KERNEL_ATTR}"
+          install -m644 "$KERNEL_OUT/dtbs/exynos/${DTB_FILE}" "artifacts/${DTB_FILE}"
+          if [ "$DTB_FILE" != "exynos9810-gtactive3.dtb" ] && [ -f "$KERNEL_OUT/dtbs/exynos/exynos9810-gtactive3.dtb" ]; then
+            install -m644 "$KERNEL_OUT/dtbs/exynos/exynos9810-gtactive3.dtb" artifacts/exynos9810-gtactive3.dtb
           fi
           MODULES_OUT=$(nix build --no-link --print-out-paths ".#packages.aarch64-linux.${KERNEL_ATTR}.modules")
           test -d "$MODULES_OUT/lib/modules/${{ steps.eval.outputs.kernel_moddir }}/kernel"
@@ -264,7 +264,7 @@ jobs:
           fi
 
           INITRD_OUT=$(nix build --no-link --print-out-paths ".#packages.aarch64-linux.initrd-${TARGET}")
-          cp "$INITRD_OUT/initrd" "artifacts/initrd-${PREFIX}"
+          install -m644 "$INITRD_OUT/initrd" "artifacts/initrd-${PREFIX}"
 
           CACHE_SIZE="$(cat "${RUNNER_TEMP}/cache-size.txt" 2>/dev/null || echo unknown)"
           {
