@@ -148,7 +148,7 @@ Safety & status:
 +#endif /* _REGS_EXYNOS9810_DP_H_ */
 --- /dev/null
 +++ b/drivers/gpu/drm/exynos9810_dp/exynos9810_dp.c
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,286 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Experimental Samsung Exynos 9810 DisplayPort v1.4 DRM bridge scaffold.

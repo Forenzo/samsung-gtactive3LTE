@@ -184,7 +184,7 @@ let
         # directly from the repo without duplicating source files.
         cp "${kernelFiles}/gtactive3lte_transport64.c" sound/soc/samsung/
         ${if enableSpeakerExperimental
-          then ''cp "${speakerOptinSource}" sound/soc/samsung/''
+          then ''cp "${speakerOptinSource}" sound/soc/samsung/t575_tas2562_e10_optin.c''
           else ''cp "${kernelFiles}/t575_tas2562_locked.c" sound/soc/samsung/''}
 
         cat >> sound/soc/samsung/Makefile <<'EOF'
