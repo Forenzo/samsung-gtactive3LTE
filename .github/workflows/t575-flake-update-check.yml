@@ -1,0 +1,48 @@
+# Lightweight reviewable upstream flake.lock update check.
+# Runs manually via workflow_dispatch (or weekly) without triggering expensive
+# full ARM64 kernel/rootfs builds. Verifies kernel derivation invariance before
+# any upstream nixpkgs bump is proposed for review.
+name: t575-flake-update-check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-flake-updates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Record current derivations and check upstream nixpkgs
+        run: |
+          set -euo pipefail
+          OLD_K1=$(nix eval --raw .#packages.aarch64-linux.kernel-exynos9810.drvPath)
+          OLD_K2=$(nix eval --raw .#packages.aarch64-linux.kernel-exynos9810-hw-exp.drvPath)
+          OLD_N2=$(nix eval --raw .#packages.aarch64-linux.toplevel-sm-t575-n2.drvPath)
+          echo "Current N1 kernel:     ${OLD_K1}"
+          echo "Current HW-Exp kernel: ${OLD_K2}"
+          echo "Current N2 toplevel:   ${OLD_N2}"
+
+          # Dry-run nixpkgs update in a temporary copy (never auto-merges)
+          nix flake update --commit-lock-file=false nixpkgs
+          git diff flake.lock | head -n 40 || true
+
+          NEW_K1=$(nix eval --raw .#packages.aarch64-linux.kernel-exynos9810.drvPath)
+          NEW_K2=$(nix eval --raw .#packages.aarch64-linux.kernel-exynos9810-hw-exp.drvPath)
+          NEW_N2=$(nix eval --raw .#packages.aarch64-linux.toplevel-sm-t575-n2.drvPath)
+          echo "Updated N1 kernel:     ${NEW_K1}"
+          echo "Updated HW-Exp kernel: ${NEW_K2}"
+          echo "Updated N2 toplevel:   ${NEW_N2}"
+
+          if [ "$OLD_K1" != "$NEW_K1" ] || [ "$OLD_K2" != "$NEW_K2" ]; then
+            echo "NOTICE: nixpkgs update changes kernel toolchain/drvPath; full ARM64 kernel rebuild would be required."
+          else
+            echo "PASS: nixpkgs update preserves kernel drvPaths (userspace-only update)."
+          fi

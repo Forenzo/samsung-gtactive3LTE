@@ -25,6 +25,7 @@ on:
         options:
           - sm-t575
           - sm-t575-hw-exp
+          - sm-t575-n2
       build_rootfs_image:
         description: "Build and upload compressed ext4 rootfs image"
         required: false
@@ -88,7 +89,11 @@ jobs:
         id: eval
         run: |
           set -euo pipefail
-          if [ "$TARGET" = "sm-t575-hw-exp" ]; then
+          if [ "$TARGET" = "sm-t575-n2" ]; then
+            KERNEL_ATTR="kernel-exynos9810-hw-exp"
+            DTB_FILE="exynos9810-gtactive3-otg.dtb"
+            BUNDLE_PREFIX="duranium-nixos-n2-sm-t575"
+          elif [ "$TARGET" = "sm-t575-hw-exp" ]; then
             KERNEL_ATTR="kernel-exynos9810-hw-exp"
             DTB_FILE="exynos9810-gtactive3-otg.dtb"
             BUNDLE_PREFIX="duranium-nixos-hw-exp-sm-t575"

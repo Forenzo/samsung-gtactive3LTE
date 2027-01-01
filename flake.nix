@@ -100,6 +100,9 @@
       smT575 = mkDeviceSystemWithKernel exynos9810Kernel ./nix/modules/devices/sm-t575.nix;
       smT570 = mkDeviceSystemWithKernel exynos9810Kernel ./nix/modules/devices/sm-t570.nix;
       smT575HwExp = mkDeviceSystemWithKernel exynos9810KernelHwExp ./nix/modules/devices/sm-t575-hw-exp.nix;
+      # N2 graphical tablet configuration reuses the cached HW-Exp kernel
+      # derivation (ZERO kernel rebuild for userspace/Phosh changes!).
+      smT575N2 = mkDeviceSystemWithKernel exynos9810KernelHwExp ./nix/modules/devices/sm-t575-n2.nix;
 
       rootfsSmT575Ext4 = pkgsAarch64.callPackage ./nix/pkgs/rootfs-image {
         nixosSystem = smT575;
@@ -111,6 +114,12 @@
         nixosSystem = smT575HwExp;
         label = "nixos-t575-hwexp";
         imageSizeMiB = 4096;
+      };
+
+      rootfsSmT575N2Ext4 = pkgsAarch64.callPackage ./nix/pkgs/rootfs-image {
+        nixosSystem = smT575N2;
+        label = "nixos-t575-n2";
+        imageSizeMiB = 8192;
       };
 
       t575NixosDiag = pkgsAarch64.writeShellScriptBin "t575-nixos-diag" (
@@ -130,6 +139,13 @@
         entryTitle = "Duranium NixOS HW-Exp (SM-T575 USB Host/OTG)";
         dtbVariant = "gtactive3-otg";
       };
+
+      efiBootBundleSmT575N2 = pkgsAarch64.callPackage ./nix/pkgs/efi-boot-bundle {
+        nixosSystem = smT575N2;
+        entryName = "duranium-nixos-n2";
+        entryTitle = "Duranium NixOS N2 (SM-T575 Phosh Tablet)";
+        dtbVariant = "gtactive3-otg";
+      };
     in
     {
       nixosModules = {
@@ -140,14 +156,23 @@
         device-gtactive3-common = ./nix/modules/devices/gtactive3-common.nix;
         device-sm-t575 = ./nix/modules/devices/sm-t575.nix;
         device-sm-t575-hw-exp = ./nix/modules/devices/sm-t575-hw-exp.nix;
+        device-sm-t575-n2 = ./nix/modules/devices/sm-t575-n2.nix;
         device-sm-t570 = ./nix/modules/devices/sm-t570.nix;
         audio-t575 = ./nix/modules/audio/t575-audio.nix;
+        desktop-phosh = ./nix/modules/desktop/phosh.nix;
+        desktop-mode-labwc = ./nix/modules/desktop/desktop-mode.nix;
+        profile-apps = ./nix/modules/profiles/apps.nix;
         profile-dev = ./nix/modules/profiles/dev.nix;
+        profile-memory-care = ./nix/modules/profiles/memory-care.nix;
+        profile-power = ./nix/modules/profiles/power.nix;
+        profile-storage = ./nix/modules/profiles/storage.nix;
+        profile-updater = ./nix/modules/profiles/updater.nix;
       };
 
       nixosConfigurations = {
         sm-t575 = smT575;
         sm-t575-hw-exp = smT575HwExp;
+        sm-t575-n2 = smT575N2;
         # Future SM-T570 (Wi-Fi) configuration sharing common/SoC/device modules.
         sm-t570 = smT570;
       };
@@ -163,6 +188,8 @@
         '';
         gtactive3-usb-prep = gtactive3UsbPrep;
         t575-nixos-diag = t575NixosDiag;
+        # Independently buildable/cacheable Ladybird browser preview (never triggers kernel rebuild).
+        ladybird = pkgsAarch64.ladybird;
         dtb-gtactive3 = pkgsAarch64.runCommand "exynos9810-gtactive3.dtb" { } ''
           cp "${exynos9810Kernel}/dtbs/exynos/exynos9810-gtactive3.dtb" "$out"
         '';
@@ -180,6 +207,10 @@
         initrd-sm-t575-hw-exp = smT575HwExp.config.system.build.initialRamdisk;
         efi-boot-bundle-sm-t575-hw-exp = efiBootBundleSmT575HwExp;
         rootfs-sm-t575-hw-exp-ext4 = rootfsSmT575HwExpExt4;
+        toplevel-sm-t575-n2 = smT575N2.config.system.build.toplevel;
+        initrd-sm-t575-n2 = smT575N2.config.system.build.initialRamdisk;
+        efi-boot-bundle-sm-t575-n2 = efiBootBundleSmT575N2;
+        rootfs-sm-t575-n2-ext4 = rootfsSmT575N2Ext4;
       };
 
       # Lightweight pure-evaluation checks (no full ARM64 build required).
@@ -211,6 +242,20 @@
           pkgsAarch64.runCommand "check-t575-hw-exp-eval" { } ''
             test "${smT575HwExp.config.hardware.deviceTree.name}" = "exynos/exynos9810-gtactive3-otg.dtb"
             test "${smT575HwExp.config.duranium.boot.entryName}" = "duranium-nixos-hw-exp"
+            touch "$out"
+          '';
+        eval-sm-t575-n2 =
+          assert smT575N2.config.services.desktopManager.phosh.enable;
+          assert smT575N2.config.systemd.services.phosh.environment.PAN_MESA_DEBUG == "noafbc";
+          assert smT575N2.config.duranium.memoryCare.enable;
+          assert smT575N2.config.services.earlyoom.enable;
+          assert !smT575N2.config.systemd.oomd.enable;
+          assert !smT575N2.config.duranium.audio.enableExperimentalSpeaker;
+          assert smT575N2.config.boot.kernelPackages.kernel.drvPath == exynos9810KernelHwExp.drvPath;
+          pkgsAarch64.runCommand "check-t575-n2-eval" { } ''
+            test "${smT575N2.config.hardware.deviceTree.name}" = "exynos/exynos9810-gtactive3-otg.dtb"
+            test "${smT575N2.config.duranium.boot.entryName}" = "duranium-nixos-n2"
+            test "${smT575N2.config.fileSystems."/".device}" = "/dev/disk/by-label/nixos-t575-n2"
             touch "$out"
           '';
       };

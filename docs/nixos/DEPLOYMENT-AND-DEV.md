@@ -2,23 +2,20 @@
 
 > **Verification boundary:** Compilation, Nix evaluation, and offline artifact assembly do **NOT** prove physical boot or hardware behavior on the SM-T575. Do not mark any item physically verified until tested by the project owner on the actual tablet.
 
-## 1. Two Coexisting Bootable Configurations
+## 1. Coexisting Bootable Configurations (256 GB Development microSD)
 
-Both configurations can live **simultaneously** on a 400 GB microSD card with distinct ext4 labels, distinct EFI directories, and distinct `systemd-boot` entries — leaving Android, r39, and r35 recovery untouched.
+All three configurations can live **simultaneously** on the **256 GB development microSD** with distinct ext4 labels, distinct EFI directories, and distinct `systemd-boot` entries — leaving internal UFS, Android, r39, and r35 recovery untouched.
 
-| Property | **N1 — Stable Migration Baseline (`sm-t575`)** | **Experimental Hardware (`sm-t575-hw-exp`)** |
-|---|---|---|
-| Kernel package | `kernel-exynos9810` (`t575-r39`, `7.3.0-r39`) | `kernel-exynos9810-hw-exp` (`t575-hw-exp`, `7.3.0-hwexp1`) |
-| DTB | `exynos9810-gtactive3.dtb` (`dr_mode="peripheral"`) | `exynos9810-gtactive3-otg.dtb` (`dr_mode="otg"`, `role-switch`) |
-| ext4 root label | `nixos-t575` | `nixos-t575-hwexp` |
-| EFI entry | `loader/entries/duranium-nixos-n1.conf` | `loader/entries/duranium-nixos-hw-exp.conf` |
-| EFI directory | `/EFI/duranium-nixos/duranium-nixos-n1/` | `/EFI/duranium-nixos/duranium-nixos-hw-exp/` |
-| USB mode | Peripheral gadget only (recovery/debug link) | Dual-role OTG (USB 2.0 High-Speed; safe `usb-prep`, `gtactive3-usb-recovery`) |
-| Audio | r39 baseline (TAS2562 locked) | Deterministic `softdep` + headphone-only UCM2 (`t575-audio-status`; TAS2562 locked) |
-| DisplayPort | Disabled | Disabled (`kernel-exynos9810-hw-exp-dp` builds independently) |
-| E10+ Speaker | Locked (`t575_tas2562_locked.c`) | Locked by default (`kernel-exynos9810-hw-exp-spk` builds independently, `allow_activation=0`) |
-| Dev profile | Not enabled | Optional `duranium.dev.enable = false` default |
-| Diagnostics | Standard bring-up tools | Includes `t575-nixos-diag`, `lsscsi`, `sg3_utils`, `cdrtools`, `udftools`, `picocom`, `edid-decode` |
+| Property | **N1 — Stable Baseline (`sm-t575`)** | **Experimental HW (`sm-t575-hw-exp`)** | **N2 — Phosh Tablet (`sm-t575-n2`)** |
+|---|---|---|---|
+| Kernel package | `kernel-exynos9810` (`7.3.0-r39`) | `kernel-exynos9810-hw-exp` (`7.3.0-hwexp1`) | **Reuses `kernel-exynos9810-hw-exp`** (0 s cached) |
+| DTB | `exynos9810-gtactive3.dtb` | `exynos9810-gtactive3-otg.dtb` | `exynos9810-gtactive3-otg.dtb` |
+| ext4 root label | `nixos-t575` | `nixos-t575-hwexp` | `nixos-t575-n2` |
+| EFI entry | `duranium-nixos-n1.conf` | `duranium-nixos-hw-exp.conf` | `duranium-nixos-n2.conf` |
+| Graphical UI | Headless | Headless | Phosh 0.59 + Phoc + Stevia OSK + Mali-G72 `noafbc` |
+| Audio | r39 baseline (TAS2562 locked) | `softdep` + UCM2 (TAS2562 locked) | PipeWire + RT5665 headphones (TAS2562 locked) |
+| Memory / Power | Default ZRAM | Default ZRAM | Memory Care (`balanced`) + TuneD + 256 GB storage hygiene |
+| Updates | Manual `nixos-rebuild` | Manual `nixos-rebuild` | `duranium-update` CLI prototype + `t575-n2-benchmark` |
 
 ### Independent Optional Kernel Targets (Compile-Test Only)
 
