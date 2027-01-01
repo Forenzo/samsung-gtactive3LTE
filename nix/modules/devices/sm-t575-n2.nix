@@ -47,11 +47,11 @@
     enableExperimentalSpeaker = lib.mkDefault false;
   };
 
-  # Modular apps: everyday tablet bundle by default; Ladybird, LibreOffice
-  # office bundle, and labwc desktop mode remain opt-in to keep 4 GB RAM lean.
+  # Include the requested office suite and Ladybird preview in N2 by default.
+  # Labwc desktop mode remains opt-in; Firefox remains the compatibility fallback.
   duranium.apps = {
-    bundle = lib.mkDefault "everyday";
-    ladybird.enable = lib.mkDefault false;
+    bundle = lib.mkDefault "office";
+    ladybird.enable = lib.mkDefault true;
     flatpak.enable = lib.mkDefault true;
   };
 
