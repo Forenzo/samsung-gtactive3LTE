@@ -22,16 +22,23 @@ in
       };
     };
 
-    # Placeholder for milestone N2 (kept disabled until N1 headless boot is
-    # verified on physical SM-T575 hardware).
-    phosh.enable = lib.mkEnableOption "Phosh mobile desktop (reserved for N2 milestone)";
+    # N1 keeps Phosh disabled by default; N2 graphical configurations set
+    # duranium.phosh.allowGraphical = true explicitly.
+    phosh = {
+      enable = lib.mkEnableOption "Phosh mobile desktop (N2 milestone)";
+      allowGraphical = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Explicit opt-in unlocking graphical Phosh sessions (remains false in headless N1/HWEXP).";
+      };
+    };
   };
 
   config = {
     assertions = [
       {
-        assertion = !cfg.phosh.enable;
-        message = "duranium.phosh.enable is reserved for milestone N2; keep disabled until N1 boot is hardware-verified on SM-T575.";
+        assertion = !cfg.phosh.enable || cfg.phosh.allowGraphical;
+        message = "duranium.phosh.enable requires duranium.phosh.allowGraphical = true (use sm-t575-n2 for graphical builds).";
       }
     ];
 
