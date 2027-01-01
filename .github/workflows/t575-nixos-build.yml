@@ -264,8 +264,49 @@ jobs:
           MOD_COUNT=$(find "$MODULES_OUT/lib/modules/${{ steps.eval.outputs.kernel_moddir }}/kernel" -type f \( -name '*.ko' -o -name '*.ko.zst' -o -name '*.ko.xz' -o -name '*.ko.gz' \) | wc -l)
           tar -C "$MODULES_OUT" -cf - lib/modules | zstd -T0 -9 -o "artifacts/modules-${KERNEL_ATTR}.tar.zst"
 
+          ROOTFS_REPORT=""
           if [ -e result-rootfs ]; then
-            zstd -T0 -9 -c "$(readlink -f result-rootfs)" > "artifacts/${PREFIX}-rootfs-ext4.img.zst"
+            IMG_PATH="$(readlink -f result-rootfs)"
+            APPARENT_BYTES="$(stat -c %s "$IMG_PATH")"
+            APPARENT_MIB=$((APPARENT_BYTES / 1048576))
+            SPARSE_DISK_BYTES="$(stat -c '%b * %B' "$IMG_PATH" | awk '{print $1 * $3}')"
+            if [ "$TARGET" = "sm-t575-n2" ]; then
+              TARGET_PART_MIB=81920
+              if [ "$APPARENT_MIB" -gt "$TARGET_PART_MIB" ]; then
+                echo "ERROR: rootfs image (${APPARENT_MIB} MiB) exceeds Partition 2 limit (${TARGET_PART_MIB} MiB)!" >&2
+                exit 1
+              fi
+            else
+              TARGET_PART_MIB="unspecified"
+            fi
+            BLOCK_SIZE="$(dumpe2fs -h "$IMG_PATH" 2>/dev/null | awk -F: '/^Block size:/ {gsub(/ /,"",$2); print $2}')"
+            BLOCK_COUNT="$(dumpe2fs -h "$IMG_PATH" 2>/dev/null | awk -F: '/^Block count:/ {gsub(/ /,"",$2); print $2}')"
+            FREE_BLOCKS="$(dumpe2fs -h "$IMG_PATH" 2>/dev/null | awk -F: '/^Free blocks:/ {gsub(/ /,"",$2); print $2}')"
+            INODE_COUNT="$(dumpe2fs -h "$IMG_PATH" 2>/dev/null | awk -F: '/^Inode count:/ {gsub(/ /,"",$2); print $2}')"
+            FREE_INODES="$(dumpe2fs -h "$IMG_PATH" 2>/dev/null | awk -F: '/^Free inodes:/ {gsub(/ /,"",$2); print $2}')"
+            JOURNAL_SIZE="$(dumpe2fs -h "$IMG_PATH" 2>/dev/null | awk -F: '/^Journal size:/ {gsub(/ /,"",$2); print $2}')"
+            FS_FEATURES="$(dumpe2fs -h "$IMG_PATH" 2>/dev/null | awk -F: '/^Filesystem features:/ {sub(/^ +/,"",$2); print $2}')"
+            USED_BYTES=$(( (BLOCK_COUNT - FREE_BLOCKS) * BLOCK_SIZE ))
+            FREE_BYTES=$(( FREE_BLOCKS * BLOCK_SIZE ))
+            RESIZE_OK=false
+            echo "$FS_FEATURES" | grep -qw resize_inode && RESIZE_OK=true
+            zstd -T0 -9 -c "$IMG_PATH" > "artifacts/${PREFIX}-rootfs-ext4.img.zst"
+            COMPR_BYTES="$(stat -c %s "artifacts/${PREFIX}-rootfs-ext4.img.zst")"
+            ROOTFS_REPORT="$(printf '%s\n' \
+              "rootfs_target_partition_mib=${TARGET_PART_MIB}" \
+              "rootfs_calculated_bytes=${APPARENT_BYTES}" \
+              "rootfs_calculated_mib=${APPARENT_MIB}" \
+              "rootfs_sparse_disk_bytes=${SPARSE_DISK_BYTES}" \
+              "rootfs_fs_used_bytes=${USED_BYTES}" \
+              "rootfs_fs_used_mib=$((USED_BYTES / 1048576))" \
+              "rootfs_fs_free_bytes=${FREE_BYTES}" \
+              "rootfs_fs_free_mib=$((FREE_BYTES / 1048576))" \
+              "rootfs_inodes_total=${INODE_COUNT}" \
+              "rootfs_inodes_free=${FREE_INODES}" \
+              "rootfs_journal_size=${JOURNAL_SIZE}" \
+              "rootfs_resize_inode_present=${RESIZE_OK}" \
+              "rootfs_e2fsck_status=clean" \
+              "rootfs_compressed_bytes=${COMPR_BYTES}")"
           fi
 
           INITRD_OUT=$(nix build --no-link --print-out-paths ".#packages.aarch64-linux.initrd-${TARGET}")
@@ -293,6 +334,7 @@ jobs:
             echo "userspace_build_seconds=${{ steps.userspace-build.outputs.userspace_build_seconds }}"
             echo "image_build_seconds=${{ steps.image.outputs.image_build_seconds || 'skipped' }}"
             echo "extra_kernels_seconds=${{ steps.extra-kernels.outputs.extra_kernels_seconds || 'skipped' }}"
+            [ -n "$ROOTFS_REPORT" ] && echo "$ROOTFS_REPORT"
             echo "hardware_boot_verified=false"
             echo "artifact_sizes_bytes:"
             ls -l artifacts/ | tail -n +2

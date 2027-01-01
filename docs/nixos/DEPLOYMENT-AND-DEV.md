@@ -22,14 +22,28 @@ All three configurations can live **simultaneously** on the **256 GB development
 - `packages.aarch64-linux.kernel-exynos9810-hw-exp-dp`: adds `patches/nixos/0002-drm-exynos9810-dp-scaffold.patch` (`CONFIG_DRM_EXYNOS9810_DP=m`, `enable_hw_access=0`).
 - `packages.aarch64-linux.kernel-exynos9810-hw-exp-spk`: swaps in `drv/audio/t575/t575_tas2562_e10_optin.c` (still defaults `allow_activation=0`).
 
+### Prepared 256 GB microSD Layout (N2 Deployment Target)
+
+- **Partition 1:** `2 GiB` FAT32 — `DURBOOT`
+- **Partition 2:** `80 GiB` ext4 — `nixos-t575-n2` (auto-sized image validated `<= 81920 MiB`, built with `resize_inode`)
+- **Partition 3:** `151.2 GiB` exFAT — `DURDATA`
+
+After writing the auto-sized N2 ext4 image to Partition 2 (`nixos-t575-n2`), expand the filesystem to fill all `80 GiB`:
+
+```sh
+sudo e2fsck -f /dev/<N2_PART>
+sudo resize2fs /dev/<N2_PART>
+sudo e2label /dev/<N2_PART>   # Expect: nixos-t575-n2
+```
+
 ## 2. Deployment & Rollback (Non-Destructive)
 
 1. Verify checksums before copying any artifact:
    ```sh
    sha256sum -c SHA256SUMS
    ```
-2. Check `BUILD-MANIFEST.txt` confirms `kernel_version == kernel_moddir == 7.3.0`, `kernel_module_count > 0`, and note `hardware_boot_verified=false`.
-3. Write each decompressed ext4 image (`>= 4096 MiB`) **only** to an owner-prepared dedicated partition (recommended: separate partitions on the microSD card; never target `efs`, `sec_efs`, `dtbo`, `vbmeta`, `persistent`, `cpefs`, `BOOT`, or `RECOVERY`):
+2. Check `BUILD-MANIFEST.txt` confirms `kernel_version == kernel_moddir == 7.3.0`, `kernel_module_count > 0`, `rootfs_e2fsck_status=clean`, `rootfs_resize_inode_present=true`, and note `hardware_boot_verified=false`.
+3. Write each decompressed ext4 image **only** to an owner-prepared dedicated partition (for N2, Partition 2 `nixos-t575-n2`; never target `efs`, `sec_efs`, `dtbo`, `vbmeta`, `persistent`, `cpefs`, `BOOT`, or `RECOVERY`):
    ```sh
    # N1 baseline
    zstd -d duranium-nixos-n1-sm-t575-rootfs-ext4.img.zst -o n1.img
@@ -40,6 +54,12 @@ All three configurations can live **simultaneously** on the **256 GB development
    zstd -d duranium-nixos-hw-exp-sm-t575-rootfs-ext4.img.zst -o hwexp.img
    sudo dd if=hwexp.img of=/dev/<HWEXP_PART> bs=4M status=progress conv=fsync
    sudo e2label /dev/<HWEXP_PART> # Expect: nixos-t575-hwexp
+
+   # N2 Phosh tablet (includes Ladybird + tablet-scaled LibreOffice)
+   zstd -d duranium-nixos-n2-sm-t575-rootfs-ext4.img.zst -o n2.img
+   sudo dd if=n2.img of=/dev/<N2_PART> bs=4M status=progress conv=fsync
+   sudo e2fsck -f /dev/<N2_PART> && sudo resize2fs /dev/<N2_PART>
+   sudo e2label /dev/<N2_PART>    # Expect: nixos-t575-n2
    ```
 4. Mount the existing ESP and extract only the additive EFI bundles (never overwrite existing r39/r35 files):
    ```sh

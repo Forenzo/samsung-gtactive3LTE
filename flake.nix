@@ -107,19 +107,30 @@
       rootfsSmT575Ext4 = pkgsAarch64.callPackage ./nix/pkgs/rootfs-image {
         nixosSystem = smT575;
         label = "nixos-t575";
-        imageSizeMiB = 4096;
+        imageSizeMiB = null;
+        freePercent = 20;
+        minFreeMiB = 1024;
+        alignMiB = 64;
       };
 
       rootfsSmT575HwExpExt4 = pkgsAarch64.callPackage ./nix/pkgs/rootfs-image {
         nixosSystem = smT575HwExp;
         label = "nixos-t575-hwexp";
-        imageSizeMiB = 4096;
+        imageSizeMiB = null;
+        freePercent = 20;
+        minFreeMiB = 1024;
+        alignMiB = 64;
       };
 
+      # Target microSD Partition 2: 80 GiB ext4 (nixos-t575-n2), expandable via resize2fs.
       rootfsSmT575N2Ext4 = pkgsAarch64.callPackage ./nix/pkgs/rootfs-image {
         nixosSystem = smT575N2;
         label = "nixos-t575-n2";
-        imageSizeMiB = 8192;
+        imageSizeMiB = null;
+        freePercent = 20;
+        minFreeMiB = 1024;
+        alignMiB = 64;
+        maxImageSizeMiB = 81920;
       };
 
       t575NixosDiag = pkgsAarch64.writeShellScriptBin "t575-nixos-diag" (
