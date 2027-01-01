@@ -2,10 +2,47 @@
 
 let
   cfg = config.duranium.dev;
+
+  duraniumDevHelper = pkgs.writeShellScriptBin "duranium-dev" ''
+    set -eu
+    cmd="''${1:-help}"
+    case "$cmd" in
+      mem-check)
+        avail_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+        avail_mb=$((avail_kb / 1024))
+        echo "MemAvailable: ''${avail_mb} MiB"
+        if [ "$avail_mb" -lt 1024 ]; then
+          echo "WARN: Low RAM (<1024 MiB) for local C++/Rust compilation; use remote builder or close browser tabs." >&2
+          exit 1
+        fi
+        echo "OK: sufficient RAM for conservative local build (max-jobs=${toString cfg.maxJobs}, cores=${toString cfg.cores})."
+        ;;
+      check-kernel)
+        repo="''${2:-.}"
+        echo "N1 kernel:     $(nix eval --raw "$repo#packages.aarch64-linux.kernel-exynos9810.drvPath")"
+        echo "HW-Exp kernel: $(nix eval --raw "$repo#packages.aarch64-linux.kernel-exynos9810-hw-exp.drvPath")"
+        ;;
+      test)
+        target="''${2:-.#sm-t575-n2}"
+        exec sudo nixos-rebuild test --flake "$target"
+        ;;
+      switch)
+        target="''${2:-.#sm-t575-n2}"
+        mountpoint -q /boot || sudo mount /boot
+        exec sudo nixos-rebuild switch --flake "$target"
+        ;;
+      rollback)
+        exec sudo nixos-rebuild switch --rollback
+        ;;
+      *)
+        echo "Usage: duranium-dev [mem-check|check-kernel <repo>|test <flake>|switch <flake>|rollback]"
+        ;;
+    esac
+  '';
 in
 {
   options.duranium.dev = {
-    enable = lib.mkEnableOption "optional on-device development profile (tuned for Exynos 9810, 4 GB RAM, 400 GB microSD)";
+    enable = lib.mkEnableOption "optional on-device development profile (tuned for Exynos 9810, 4 GB RAM, 256 GB microSD)";
 
     includeRust = lib.mkOption {
       type = lib.types.bool;
@@ -14,6 +51,12 @@ in
         Install Rust toolchain (rustc, cargo, rustfmt, clippy). Kept optional
         to minimize baseline storage and memory usage on the 4 GB RAM tablet.
       '';
+    };
+
+    includeSccache = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Optionally install sccache for Rust/C++ build caching.";
     };
 
     maxJobs = lib.mkOption {
@@ -74,7 +117,7 @@ in
     nix.distributedBuilds = cfg.remoteBuilders != [ ];
     nix.buildMachines = cfg.remoteBuilders;
 
-    # Automatic weekly GC keeping recent generations for rollback on microSD.
+    # Automatic weekly GC keeping recent generations for rollback on 256 GB microSD.
     nix.gc = {
       automatic = lib.mkDefault true;
       dates = lib.mkDefault "weekly";
@@ -96,6 +139,7 @@ in
       # C/C++ build toolchain & generators
       gcc
       clang
+      ccache
       gnumake
       cmake
       ninja
@@ -117,11 +161,16 @@ in
       strace
       gdb
       nix-tree
-    ] ++ lib.optionals cfg.includeRust [
+      duraniumDevHelper
+    ]
+    ++ lib.optionals cfg.includeRust [
       rustc
       cargo
       rustfmt
       clippy
+    ]
+    ++ lib.optionals cfg.includeSccache [
+      sccache
     ];
   };
 }
