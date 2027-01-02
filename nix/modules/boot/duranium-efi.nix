@@ -96,6 +96,7 @@ in
       description = "Register initial Nix store paths from /nix-path-registration";
       wantedBy = [ "multi-user.target" ];
       after = [ "local-fs.target" ];
+      before = [ "nix-daemon.service" "nix-daemon.socket" ];
       unitConfig.ConditionPathExists = "/nix-path-registration";
       serviceConfig = {
         Type = "oneshot";
@@ -104,6 +105,8 @@ in
       script = ''
         if [ -f /nix-path-registration ]; then
           /run/current-system/sw/bin/nix-store --load-db < /nix-path-registration
+          mkdir -p /var/lib/duranium
+          touch /var/lib/duranium/nix-db-registered
           rm -f /nix-path-registration
         fi
       '';

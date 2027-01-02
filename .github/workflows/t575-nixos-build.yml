@@ -26,6 +26,7 @@ on:
           - sm-t575
           - sm-t575-hw-exp
           - sm-t575-n2
+          - sm-t575-ufs
       build_rootfs_image:
         description: "Build and upload compressed ext4 rootfs image"
         required: false
@@ -89,7 +90,11 @@ jobs:
         id: eval
         run: |
           set -euo pipefail
-          if [ "$TARGET" = "sm-t575-n2" ]; then
+          if [ "$TARGET" = "sm-t575-ufs" ]; then
+            KERNEL_ATTR="kernel-exynos9810-hw-exp"
+            DTB_FILE="exynos9810-gtactive3-otg.dtb"
+            BUNDLE_PREFIX="duranium-nixos-n3-sm-t575"
+          elif [ "$TARGET" = "sm-t575-n2" ]; then
             KERNEL_ATTR="kernel-exynos9810-hw-exp"
             DTB_FILE="exynos9810-gtactive3-otg.dtb"
             BUNDLE_PREFIX="duranium-nixos-n2-sm-t575"
@@ -270,7 +275,13 @@ jobs:
             APPARENT_BYTES="$(stat -c %s "$IMG_PATH")"
             APPARENT_MIB=$((APPARENT_BYTES / 1048576))
             SPARSE_DISK_BYTES="$(stat -c '%b * %B' "$IMG_PATH" | awk '{print $1 * $3}')"
-            if [ "$TARGET" = "sm-t575-n2" ]; then
+            if [ "$TARGET" = "sm-t575-ufs" ]; then
+              TARGET_PART_MIB=32768
+              if [ "$APPARENT_MIB" -gt "$TARGET_PART_MIB" ]; then
+                echo "ERROR: rootfs image (${APPARENT_MIB} MiB) exceeds loop0p6 safety limit (${TARGET_PART_MIB} MiB)!" >&2
+                exit 1
+              fi
+            elif [ "$TARGET" = "sm-t575-n2" ]; then
               TARGET_PART_MIB=81920
               if [ "$APPARENT_MIB" -gt "$TARGET_PART_MIB" ]; then
                 echo "ERROR: rootfs image (${APPARENT_MIB} MiB) exceeds Partition 2 limit (${TARGET_PART_MIB} MiB)!" >&2
@@ -285,6 +296,12 @@ jobs:
             INODE_COUNT="$(dumpe2fs -h "$IMG_PATH" 2>/dev/null | awk -F: '/^Inode count:/ {gsub(/ /,"",$2); print $2}')"
             FREE_INODES="$(dumpe2fs -h "$IMG_PATH" 2>/dev/null | awk -F: '/^Free inodes:/ {gsub(/ /,"",$2); print $2}')"
             JOURNAL_SIZE="$(dumpe2fs -h "$IMG_PATH" 2>/dev/null | awk -F: '/^Journal size:/ {gsub(/ /,"",$2); print $2}')"
+            if [ -z "$JOURNAL_SIZE" ]; then
+              JOURNAL_BYTES="$(debugfs -R 'stat <8>' "$IMG_PATH" 2>/dev/null | awk '/Size:/ {for(i=1;i<=NF;i++) if($i=="Size:") print $(i+1)}')"
+              if [ -n "$JOURNAL_BYTES" ]; then
+                JOURNAL_SIZE="$((JOURNAL_BYTES / 1048576))M"
+              fi
+            fi
             FS_FEATURES="$(dumpe2fs -h "$IMG_PATH" 2>/dev/null | awk -F: '/^Filesystem features:/ {sub(/^ +/,"",$2); print $2}')"
             USED_BYTES=$(( (BLOCK_COUNT - FREE_BLOCKS) * BLOCK_SIZE ))
             FREE_BYTES=$(( FREE_BLOCKS * BLOCK_SIZE ))
@@ -303,10 +320,16 @@ jobs:
               "rootfs_fs_free_mib=$((FREE_BYTES / 1048576))" \
               "rootfs_inodes_total=${INODE_COUNT}" \
               "rootfs_inodes_free=${FREE_INODES}" \
-              "rootfs_journal_size=${JOURNAL_SIZE}" \
+              "rootfs_journal_size=${JOURNAL_SIZE:-unknown}" \
               "rootfs_resize_inode_present=${RESIZE_OK}" \
               "rootfs_e2fsck_status=clean" \
+              "rootfs_owner_audit=0:0_tmp_1777_verified" \
               "rootfs_compressed_bytes=${COMPR_BYTES}")"
+          fi
+
+          if [ "$TARGET" = "sm-t575-ufs" ]; then
+            install -m755 scripts/duranium-ufs-install.py artifacts/duranium-ufs-install.py
+            install -m644 docs/nixos/N3-INTERNAL-UFS.md artifacts/N3-INTERNAL-UFS.md
           fi
 
           INITRD_OUT=$(nix build --no-link --print-out-paths ".#packages.aarch64-linux.initrd-${TARGET}")

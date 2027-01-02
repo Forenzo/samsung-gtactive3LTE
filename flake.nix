@@ -103,6 +103,10 @@
       # N2 graphical tablet configuration reuses the cached HW-Exp kernel
       # derivation (ZERO kernel rebuild for userspace/Phosh changes!).
       smT575N2 = mkDeviceSystemWithKernel exynos9810KernelHwExp ./nix/modules/devices/sm-t575-n2.nix;
+      # N3 internal UFS loop-backed installation (inside existing LUKS2 loop0p6)
+      # preserves the complete N2 tablet environment and reuses the exact same
+      # HW-Exp kernel derivation with zero kernel rebuild.
+      smT575Ufs = mkDeviceSystemWithKernel exynos9810KernelHwExp ./nix/modules/devices/sm-t575-ufs.nix;
 
       rootfsSmT575Ext4 = pkgsAarch64.callPackage ./nix/pkgs/rootfs-image {
         nixosSystem = smT575;
@@ -133,6 +137,19 @@
         maxImageSizeMiB = 81920;
       };
 
+      # Target internal UFS backing FS (loop0p6 ~39.9 GiB LUKS2 ext4).
+      # Cap initial auto-sized image at 32 GiB so Alpine recovery keeps headroom;
+      # macOS installer expands the image on-device (default 16 GiB).
+      rootfsSmT575UfsExt4 = pkgsAarch64.callPackage ./nix/pkgs/rootfs-image {
+        nixosSystem = smT575Ufs;
+        label = "nixos-t575-n3";
+        imageSizeMiB = null;
+        freePercent = 20;
+        minFreeMiB = 1024;
+        alignMiB = 64;
+        maxImageSizeMiB = 32768;
+      };
+
       t575NixosDiag = pkgsAarch64.writeShellScriptBin "t575-nixos-diag" (
         builtins.readFile ./scripts/t575-nixos-diag.sh
       );
@@ -157,6 +174,13 @@
         entryTitle = "Duranium NixOS N2 (SM-T575 Phosh Tablet)";
         dtbVariant = "gtactive3-otg";
       };
+
+      efiBootBundleSmT575Ufs = pkgsAarch64.callPackage ./nix/pkgs/efi-boot-bundle {
+        nixosSystem = smT575Ufs;
+        entryName = "duranium-nixos-n3";
+        entryTitle = "Duranium NixOS N3 (SM-T575 Internal UFS)";
+        dtbVariant = "gtactive3-otg";
+      };
     in
     {
       nixosModules = {
@@ -168,6 +192,7 @@
         device-sm-t575 = ./nix/modules/devices/sm-t575.nix;
         device-sm-t575-hw-exp = ./nix/modules/devices/sm-t575-hw-exp.nix;
         device-sm-t575-n2 = ./nix/modules/devices/sm-t575-n2.nix;
+        device-sm-t575-ufs = ./nix/modules/devices/sm-t575-ufs.nix;
         device-sm-t570 = ./nix/modules/devices/sm-t570.nix;
         audio-t575 = ./nix/modules/audio/t575-audio.nix;
         desktop-phosh = ./nix/modules/desktop/phosh.nix;
@@ -184,6 +209,7 @@
         sm-t575 = smT575;
         sm-t575-hw-exp = smT575HwExp;
         sm-t575-n2 = smT575N2;
+        sm-t575-ufs = smT575Ufs;
         # Future SM-T570 (Wi-Fi) configuration sharing common/SoC/device modules.
         sm-t570 = smT570;
       };
@@ -222,6 +248,10 @@
         initrd-sm-t575-n2 = smT575N2.config.system.build.initialRamdisk;
         efi-boot-bundle-sm-t575-n2 = efiBootBundleSmT575N2;
         rootfs-sm-t575-n2-ext4 = rootfsSmT575N2Ext4;
+        toplevel-sm-t575-ufs = smT575Ufs.config.system.build.toplevel;
+        initrd-sm-t575-ufs = smT575Ufs.config.system.build.initialRamdisk;
+        efi-boot-bundle-sm-t575-ufs = efiBootBundleSmT575Ufs;
+        rootfs-sm-t575-ufs-ext4 = rootfsSmT575UfsExt4;
       };
 
       # Lightweight pure-evaluation checks (no full ARM64 build required).
@@ -267,6 +297,23 @@
             test "${smT575N2.config.hardware.deviceTree.name}" = "exynos/exynos9810-gtactive3-otg.dtb"
             test "${smT575N2.config.duranium.boot.entryName}" = "duranium-nixos-n2"
             test "${smT575N2.config.fileSystems."/".device}" = "/dev/disk/by-label/nixos-t575-n2"
+            touch "$out"
+          '';
+        eval-sm-t575-ufs =
+          assert smT575Ufs.config.duranium.ufsBoot.enable;
+          assert !smT575Ufs.config.boot.loader.systemd-boot.enable;
+          assert smT575Ufs.config.services.desktopManager.phosh.enable;
+          assert smT575Ufs.config.duranium.apps.bundle == "office";
+          assert smT575Ufs.config.duranium.apps.ladybird.enable;
+          assert smT575Ufs.config.boot.kernelPackages.kernel.drvPath == exynos9810KernelHwExp.drvPath;
+          assert exynos9810KernelHwExp.config.isYes "BLK_DEV_LOOP";
+          assert exynos9810KernelHwExp.config.isYes "BLK_DEV_DM";
+          assert exynos9810KernelHwExp.config.isYes "DM_CRYPT";
+          assert exynos9810KernelHwExp.config.isYes "EXT4_FS";
+          pkgsAarch64.runCommand "check-t575-ufs-eval" { } ''
+            test "${smT575Ufs.config.hardware.deviceTree.name}" = "exynos/exynos9810-gtactive3-otg.dtb"
+            test "${smT575Ufs.config.duranium.boot.entryName}" = "duranium-nixos-n3"
+            test "${smT575Ufs.config.fileSystems."/".device}" = "/dev/disk/by-label/nixos-t575-n3"
             touch "$out"
           '';
       };

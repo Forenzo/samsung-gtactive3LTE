@@ -2,6 +2,7 @@
 , closureInfo
 , coreutils
 , e2fsprogs
+, fakeroot
 , gnutar
 , python3
 , runCommand
@@ -45,6 +46,7 @@ runCommand "duranium-${label}-ext4-${nixosSystem.config.system.nixos.label}.img"
     nativeBuildInputs = [
       coreutils
       e2fsprogs
+      fakeroot
       gnutar
       python3
       zstd
@@ -66,6 +68,7 @@ runCommand "duranium-${label}-ext4-${nixosSystem.config.system.nixos.label}.img"
              "$root/boot/loader/entries" \
              "$root/etc" \
              "$root/var/lib/firmware" \
+             "$root/var/lib/duranium" \
              "$root/proc" "$root/sys" "$root/dev" "$root/run" "$root/tmp"
 
     echo "Copying Nix closure into staging root (preserving hard links)..."
@@ -88,6 +91,17 @@ KERNEL_VERSION=${nixosSystem.config.boot.kernelPackages.kernel.version}
 KERNEL_MODDIR=${nixosSystem.config.boot.kernelPackages.kernel.modDirVersion}
 TOPLEVEL=${toplevel}
 EOF
+
+    # Enforce canonical rootfs permissions before packaging (prevents mode drift
+    # and guarantees sticky-bit /tmp). Ownership is normalized to 0:0 via
+    # fakeroot during mkfs.ext4 -d below so builder UID 1000:100 never leaks.
+    chmod 0755 "$root" "$root/nix" "$root/nix/store" "$root/nix/var" \
+      "$root/nix/var/nix" "$root/nix/var/nix/profiles" "$root/nix/var/nix/db" \
+      "$root/boot" "$root/boot/loader" "$root/boot/loader/entries" \
+      "$root/etc" "$root/var" "$root/var/lib" "$root/var/lib/firmware" \
+      "$root/var/lib/duranium" "$root/proc" "$root/sys" "$root/dev" "$root/run"
+    chmod 1777 "$root/tmp"
+    chmod 0644 "$root/nix-path-registration" "$root/etc/NIXOS" "$root/etc/duranium-nixos-release"
 
     # Optional safe Nix store deduplication (immutable files >= 4 KiB only)
     # plus exact unique-inode block/inode accounting.
@@ -319,21 +333,86 @@ PY
     echo "  calculated_image_mib:    $CALCULATED_MIB MiB (aligned to ${toString alignMiB} MiB)"
 
     # Create a sparse 4K-block ext4 image supporting subsequent resize2fs expansion.
+    # Run under fakeroot with chown -Rh 0:0 and -E root_owner=0:0 so builder
+    # UID/GID (e.g. 1000:100 on CI runners) never leaks into the ext4 image.
     img="$TMPDIR/rootfs.img"
     truncate -s "''${CALCULATED_MIB}M" "$img"
-    mkfs.ext4 -F \
-      -b 4096 \
-      -I 256 \
-      -J "size=${toString journalSizeMiB}" \
-      -m 1 \
-      -N "$TARGET_INODES" \
-      -O resize_inode,metadata_csum \
-      -L "${label}" \
-      -d "$root" \
-      "$img"
+    fakeroot -- sh -eu -c '
+      chown -Rh 0:0 "$1"
+      mkfs.ext4 -F \
+        -b 4096 \
+        -I 256 \
+        -J "size=$2" \
+        -m 1 \
+        -N "$3" \
+        -O resize_inode,metadata_csum \
+        -E root_owner=0:0 \
+        -L "$4" \
+        -d "$1" \
+        "$5"
+    ' _ "$root" "${toString journalSizeMiB}" "$TARGET_INODES" "${label}" "$img"
 
     echo "=== VERIFYING EXT4 FILESYSTEM WITH e2fsck -fn ==="
     e2fsck -fn "$img"
+
+    echo "=== VERIFYING ROOTFS OWNERSHIP & PERMISSIONS (UID:GID 0:0, /tmp 1777) ==="
+    python3 - "$img" <<'AUDIT'
+import re
+import subprocess
+import sys
+
+img = sys.argv[1]
+
+def debugfs_cmd(cmd):
+    return subprocess.check_output(["debugfs", "-R", cmd, img], text=True, stderr=subprocess.DEVNULL)
+
+def check_stat(path, expect_mode_oct=None):
+    out = debugfs_cmd(f"stat {path}")
+    m_mode = re.search(r"Mode:\s+([0-7]+)", out)
+    m_uid = re.search(r"User:\s+(\d+)", out)
+    m_gid = re.search(r"Group:\s+(\d+)", out)
+    assert m_mode and m_uid and m_gid, f"Could not parse debugfs stat for {path}:\n{out}"
+    mode = m_mode.group(1)[-4:].zfill(4)
+    uid = int(m_uid.group(1))
+    gid = int(m_gid.group(1))
+    if uid != 0 or gid != 0:
+        raise SystemExit(f"ERROR: {path} has non-root ownership {uid}:{gid} (expected 0:0)")
+    if expect_mode_oct is not None and mode != expect_mode_oct:
+        raise SystemExit(f"ERROR: {path} has mode {mode} (expected {expect_mode_oct})")
+    print(f"  OK {path}: uid={uid} gid={gid} mode={mode}")
+
+check_stat("/", "0755")
+check_stat("/tmp", "1777")
+check_stat("/nix", "0755")
+check_stat("/nix/store", "0755")
+check_stat("/etc", "0755")
+check_stat("/nix-path-registration", "0644")
+
+# Audit ALL top-level entries and ALL /nix/store direct children for UID/GID 0:0.
+bad = 0
+checked = 0
+for parent in ["/", "/etc", "/nix/var/nix/profiles", "/nix/store"]:
+    ls_out = debugfs_cmd(f"ls -l {parent}")
+    for line in ls_out.splitlines():
+        parts = line.split()
+        if len(parts) < 8 or not parts[0].isdigit():
+            continue
+        uid, gid = int(parts[2]), int(parts[3])
+        name = parts[-1]
+        if name in (".", "..", "lost+found"):
+            continue
+        checked += 1
+        if uid != 0 or gid != 0:
+            print(f"ERROR: {parent}/{name} owned by {uid}:{gid} (expected 0:0)", file=sys.stderr)
+            bad += 1
+            if bad >= 20:
+                break
+    if bad >= 20:
+        break
+if bad:
+    raise SystemExit(f"ERROR: found {bad}+ non-root objects in rootfs image")
+print(f"  OK audited {checked} entries across /, /etc, /nix/var/nix/profiles, /nix/store: 0 non-root")
+AUDIT
 
     echo "=== EXT4 SUPERBLOCK SUMMARY ==="
     dumpe2fs -h "$img" 2>/dev/null | grep -E '^(Filesystem volume name|Filesystem features|Block size|Block count|Free blocks|Reserved block count|Inode count|Free inodes|Journal size):'
